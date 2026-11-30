@@ -4,12 +4,19 @@ services:
     restart: unless-stopped
     environment: { POSTGRES_USER: vault, POSTGRES_PASSWORD: "${DB_PASSWORD}", POSTGRES_DB: vault }
     volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vault -d vault"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
   api:
     build: ./backend
     restart: unless-stopped
     env_file: ./backend/.env
     environment: { DATABASE_URL: "postgresql+psycopg2://vault:${DB_PASSWORD}@db:5432/vault" }
-    depends_on: [db]
+    depends_on:
+      db:
+        condition: service_healthy
     volumes: [vaultdata:/data]
   web:
     build: ./frontend

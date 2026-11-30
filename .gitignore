@@ -1,0 +1,17 @@
+# Runtime secrets
+**/.env
+**/.env.*
+!**/.env.example
+
+# Dependencies and build output
+**/node_modules/
+**/dist/
+**/__pycache__/
+**/*.py[cod]
+
+# Local data and editor files
+**/.data/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

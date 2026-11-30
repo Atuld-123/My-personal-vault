@@ -7,6 +7,8 @@ from argon2.exceptions import VerifyMismatchError
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from pydantic import BaseModel, EmailStr, Field
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -30,6 +32,15 @@ app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins.split(","), allow_methods=["*"],
                    allow_headers=["*"], allow_credentials=False)
+
+class VaultStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            if exc.status_code != 404 or path == "api" or path.startswith("api/"):
+                raise
+            return await super().get_response("index.html", scope)
 
 @app.middleware("http")
 async def sec_headers(request, call_next):
@@ -515,3 +526,8 @@ async def backup_restore(request: Request, file: UploadFile = File(...), passphr
 
 @app.get("/api/health")
 def health(): return {"ok": True}
+
+# The Render image bundles the Vite build into /srv/static. Keep this mount last
+# so API routes above take precedence, while React Router paths serve index.html.
+if os.path.isdir("/srv/static"):
+    app.mount("/", VaultStaticFiles(directory="/srv/static", html=True), name="frontend")
