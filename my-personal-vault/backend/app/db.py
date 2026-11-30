@@ -4,7 +4,16 @@ from sqlalchemy import (create_engine, Column, Integer, String, Text, DateTime, 
 from sqlalchemy.orm import declarative_base, sessionmaker
 from .config import settings
 
-engine = create_engine(settings.database_url, pool_pre_ping=True)
+database_url = settings.database_url
+# Render's Postgres connection string uses the generic ``postgresql://`` scheme.
+# Select the installed psycopg2 driver explicitly; newer SQLAlchemy releases may
+# otherwise resolve the generic scheme to psycopg (v3).
+if database_url.startswith("postgres://"):
+    database_url = "postgresql+psycopg2://" + database_url[len("postgres://"):]
+elif database_url.startswith("postgresql://"):
+    database_url = "postgresql+psycopg2://" + database_url[len("postgresql://"):]
+
+engine = create_engine(database_url, pool_pre_ping=True)
 SessionLocal = sessionmaker(bind=engine, autoflush=False)
 Base = declarative_base()
 _now = dict(default=datetime.utcnow)
