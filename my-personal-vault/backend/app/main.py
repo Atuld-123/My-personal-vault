@@ -1,0 +1,517 @@
+import hashlib, io, mimetypes, os, uuid, jwt
+from datetime import datetime, date, timedelta, timezone
+from decimal import Decimal
+from typing import Optional, List
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, EmailStr, Field
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
+from sqlalchemy import func, or_
+from sqlalchemy.orm import Session
+from . import backup as bk
+from .config import settings
+from .db import *
+
+Base.metadata.create_all(engine)
+with SessionLocal() as s:
+    for n in CATEGORIES:
+        if not s.query(Category).filter_by(name=n).first(): s.add(Category(name=n))
+    s.commit()
+
+ph = PasswordHasher()
+limiter = Limiter(key_func=get_remote_address)
+app = FastAPI(title="My Personal Vault", docs_url=None, redoc_url=None)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins.split(","), allow_methods=["*"],
+                   allow_headers=["*"], allow_credentials=False)
+
+@app.middleware("http")
+async def sec_headers(request, call_next):
+    r = await call_next(request)
+    r.headers.update({"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+                      "Referrer-Policy": "no-referrer", "Strict-Transport-Security": "max-age=31536000"})
+    return r
+
+def get_db():
+    db = SessionLocal()
+    try: yield db
+    finally: db.close()
+
+def token_for(uid):
+    exp = datetime.now(timezone.utc) + timedelta(minutes=settings.access_minutes)
+    return jwt.encode({"sub": str(uid), "exp": exp}, settings.secret_key, "HS256")
+
+def current_user(request: Request, db: Session = Depends(get_db)) -> User:
+    h = request.headers.get("authorization", "")
+    try:
+        uid = int(jwt.decode(h.split(" ", 1)[1], settings.secret_key, ["HS256"])["sub"])
+    except Exception:
+        raise HTTPException(401, "Not authenticated")
+    u = db.get(User, uid)
+    if not u: raise HTTPException(401, "Not authenticated")
+    return u
+
+def owned(db, model, uid, id_):
+    o = db.query(model).filter(model.id == id_, model.user_id == uid).first()
+    if not o: raise HTTPException(404, "Not found")
+    return o
+
+# ---------- files ----------
+ALLOWED = {".pdf": b"%PDF", ".png": b"\x89PNG", ".jpg": b"\xff\xd8", ".jpeg": b"\xff\xd8",
+           ".docx": b"PK", ".xlsx": b"PK", ".doc": b"\xd0\xcf\x11\xe0", ".xls": b"\xd0\xcf\x11\xe0"}
+
+async def save_upload(f: UploadFile, uid: int):
+    fname = os.path.basename(f.filename or "file")
+    ext = os.path.splitext(fname)[1].lower()
+    if ext not in ALLOWED: raise HTTPException(415, f"File type {ext or '(none)'} not allowed")
+    name = uuid.uuid4().hex + ext
+    path = os.path.join(bk.user_dir(uid), name)
+    h, size, head, limit = hashlib.sha256(), 0, b"", settings.max_upload_mb * 1024 * 1024
+    try:
+        with open(path, "wb") as out:
+            while chunk := await f.read(1024 * 1024):
+                head = head or chunk[:8]
+                size += len(chunk)
+                if size > limit: raise HTTPException(413, f"File exceeds {settings.max_upload_mb} MB")
+                h.update(chunk); out.write(chunk)
+        if not size or not head.startswith(ALLOWED[ext]): raise HTTPException(415, "File content does not match its type")
+    except Exception:
+        if os.path.exists(path): os.remove(path)
+        raise
+    return dict(original_filename=fname, stored_name=name, size=size, sha256=h.hexdigest(),
+                mime=mimetypes.guess_type(fname)[0] or "application/octet-stream")
+
+def send_file(uid, obj, inline):
+    p = os.path.join(bk.user_dir(uid), obj.stored_name)
+    if not os.path.exists(p): raise HTTPException(404, "File missing from storage")
+    return FileResponse(p, media_type=obj.mime, filename=obj.original_filename,
+                        content_disposition_type="inline" if inline else "attachment")
+
+def rm_file(uid, name):
+    p = os.path.join(bk.user_dir(uid), name)
+    if os.path.exists(p): os.remove(p)
+
+# ---------- auth ----------
+class RegisterIn(BaseModel):
+    email: EmailStr; name: str = Field(min_length=1, max_length=120); password: str = Field(min_length=10, max_length=128)
+class LoginIn(BaseModel):
+    email: EmailStr; password: str
+class PwChange(BaseModel):
+    current_password: str; new_password: str = Field(min_length=10, max_length=128)
+class PwReset(BaseModel):
+    email: EmailStr; reset_secret: str; new_password: str = Field(min_length=10, max_length=128)
+class PinIn(BaseModel):
+    pin: str = Field(pattern=r"^\d{4,8}$")
+
+def user_out(u): return {"id": u.id, "email": u.email, "name": u.name, "has_pin": bool(u.pin_hash)}
+
+@app.post("/api/auth/register")
+@limiter.limit("5/hour")
+def register(request: Request, b: RegisterIn, db: Session = Depends(get_db)):
+    if db.query(User).count() and not settings.allow_registration: raise HTTPException(403, "Registration is closed")
+    if db.query(User).filter_by(email=b.email.lower()).first(): raise HTTPException(409, "Email already registered")
+    u = User(email=b.email.lower(), name=b.name, password_hash=ph.hash(b.password)); db.add(u); db.commit()
+    return {"token": token_for(u.id), "user": user_out(u)}
+
+@app.post("/api/auth/login")
+@limiter.limit("5/minute")
+def login(request: Request, b: LoginIn, db: Session = Depends(get_db)):
+    u = db.query(User).filter_by(email=b.email.lower()).first()
+    try:
+        if not u: raise VerifyMismatchError()
+        ph.verify(u.password_hash, b.password)
+    except VerifyMismatchError:
+        raise HTTPException(401, "Invalid email or password")
+    return {"token": token_for(u.id), "user": user_out(u)}
+
+@app.get("/api/auth/me")
+def me(u: User = Depends(current_user)): return user_out(u)
+
+@app.post("/api/auth/refresh")
+def refresh(u: User = Depends(current_user)): return {"token": token_for(u.id)}
+
+@app.post("/api/auth/change-password")
+@limiter.limit("5/minute")
+def change_pw(request: Request, b: PwChange, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    try: ph.verify(u.password_hash, b.current_password)
+    except VerifyMismatchError: raise HTTPException(401, "Current password is wrong")
+    u.password_hash = ph.hash(b.new_password); db.commit(); return {"ok": True}
+
+@app.post("/api/auth/reset-password")
+@limiter.limit("3/hour")
+def reset_pw(request: Request, b: PwReset, db: Session = Depends(get_db)):
+    u = db.query(User).filter_by(email=b.email.lower()).first()
+    import secrets as sc
+    if not u or not sc.compare_digest(b.reset_secret, settings.reset_secret): raise HTTPException(403, "Invalid reset request")
+    u.password_hash = ph.hash(b.new_password); db.commit(); return {"ok": True}
+
+@app.put("/api/auth/pin")
+def set_pin(b: PinIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    u.pin_hash = ph.hash(b.pin); db.commit(); return {"ok": True}
+
+@app.delete("/api/auth/pin")
+def clear_pin(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    u.pin_hash = None; db.commit(); return {"ok": True}
+
+@app.post("/api/auth/pin/verify")
+@limiter.limit("10/minute")
+def verify_pin(request: Request, b: PinIn, u: User = Depends(current_user)):
+    try: ph.verify(u.pin_hash or "", b.pin)
+    except Exception: raise HTTPException(401, "Wrong PIN")
+    return {"ok": True}
+
+# ---------- categories, folders, settings ----------
+@app.get("/api/categories")
+def categories(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    return [{"id": c.id, "name": c.name} for c in db.query(Category).order_by(Category.id)]
+
+class FolderIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+@app.get("/api/folders")
+def folders(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    cnt = dict(db.query(Document.folder_id, func.count()).filter(Document.user_id == u.id).group_by(Document.folder_id).all())
+    return [{"id": f.id, "name": f.name, "documents": cnt.get(f.id, 0)} for f in db.query(Folder).filter_by(user_id=u.id).order_by(Folder.name)]
+
+@app.post("/api/folders")
+def folder_add(b: FolderIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    if db.query(Folder).filter_by(user_id=u.id, name=b.name).first(): raise HTTPException(409, "Folder exists")
+    f = Folder(user_id=u.id, name=b.name); db.add(f); db.commit(); return {"id": f.id, "name": f.name}
+
+@app.patch("/api/folders/{id}")
+def folder_rename(id: int, b: FolderIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    f = owned(db, Folder, u.id, id); f.name = b.name; db.commit(); return {"id": f.id, "name": f.name}
+
+@app.delete("/api/folders/{id}")
+def folder_del(id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    db.delete(owned(db, Folder, u.id, id)); db.commit(); return {"ok": True}  # documents become unfiled
+
+@app.get("/api/settings")
+def settings_get(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    return {s.key: s.value for s in db.query(AppSetting).filter_by(user_id=u.id)}
+
+@app.put("/api/settings")
+def settings_put(b: dict, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    for k, v in b.items():
+        if not isinstance(k, str) or len(k) > 60 or len(str(v)) > 500: raise HTTPException(422, "Invalid setting")
+        s = db.query(AppSetting).filter_by(user_id=u.id, key=k).first()
+        if s: s.value = str(v)
+        else: db.add(AppSetting(user_id=u.id, key=k, value=str(v)))
+    db.commit(); return settings_get(u, db)
+
+# ---------- documents ----------
+def parse_tags(csv): return sorted({t.strip().lower()[:60] for t in (csv or "").split(",") if t.strip()})
+
+def set_tags(db, uid, doc_id, names):
+    db.query(DocTag).filter_by(document_id=doc_id).delete()
+    for n in names:
+        t = db.query(Tag).filter_by(user_id=uid, name=n).first()
+        if not t: t = Tag(user_id=uid, name=n); db.add(t); db.flush()
+        db.add(DocTag(user_id=uid, document_id=doc_id, tag_id=t.id))
+
+def docs_out(db, uid, docs):
+    ids = [d.id for d in docs]
+    tags = {}
+    for dt, t in db.query(DocTag, Tag).join(Tag, Tag.id == DocTag.tag_id).filter(DocTag.document_id.in_(ids)):
+        tags.setdefault(dt.document_id, []).append(t.name)
+    fav = {f.document_id for f in db.query(Favorite).filter(Favorite.user_id == uid, Favorite.document_id.in_(ids))}
+    cats = {c.id: c.name for c in db.query(Category)}
+    fol = {f.id: f.name for f in db.query(Folder).filter_by(user_id=uid)}
+    return [{"id": d.id, "title": d.title, "original_filename": d.original_filename, "mime": d.mime, "size": d.size,
+             "category_id": d.category_id, "category": cats.get(d.category_id), "folder_id": d.folder_id,
+             "folder": fol.get(d.folder_id), "description": d.description, "tags": sorted(tags.get(d.id, [])),
+             "favorite": d.id in fav, "created_at": d.created_at, "last_viewed_at": d.last_viewed_at} for d in docs]
+
+@app.post("/api/documents")
+async def doc_upload(files: List[UploadFile] = File(...), title: str = Form(""), category_id: Optional[int] = Form(None),
+                     folder_id: Optional[int] = Form(None), description: str = Form(""), tags: str = Form(""),
+                     allow_duplicate: bool = Form(False), u: User = Depends(current_user), db: Session = Depends(get_db)):
+    if folder_id: owned(db, Folder, u.id, folder_id)
+    if category_id and not db.get(Category, category_id): raise HTTPException(422, "Bad category")
+    results = []
+    for f in files:
+        try:
+            info = await save_upload(f, u.id)
+            dup = db.query(Document).filter_by(user_id=u.id, sha256=info["sha256"]).first()
+            if dup and not allow_duplicate:
+                rm_file(u.id, info["stored_name"])
+                results.append({"filename": f.filename, "ok": False, "duplicate_of": dup.id, "error": "Duplicate file"}); continue
+            d = Document(user_id=u.id, title=(title if len(files) == 1 and title else os.path.splitext(info["original_filename"])[0])[:255],
+                         category_id=category_id, folder_id=folder_id, description=description, **info)
+            db.add(d); db.flush(); set_tags(db, u.id, d.id, parse_tags(tags)); db.commit()
+            results.append({"filename": f.filename, "ok": True, "document": docs_out(db, u.id, [d])[0]})
+        except HTTPException as e:
+            db.rollback(); results.append({"filename": f.filename, "ok": False, "error": e.detail})
+    return results
+
+@app.get("/api/documents")
+def doc_list(q: str = "", category_id: Optional[int] = None, folder_id: Optional[int] = None, favorite: bool = False,
+             recent: bool = False, date_from: Optional[date] = None, date_to: Optional[date] = None, sort: str = "date",
+             order: str = "desc", limit: int = 50, offset: int = 0, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    qs = db.query(Document).filter(Document.user_id == u.id)
+    if q:
+        like = f"%{q}%"
+        tagged = db.query(DocTag.document_id).join(Tag, Tag.id == DocTag.tag_id).filter(Tag.name.ilike(like))
+        qs = qs.filter(or_(Document.title.ilike(like), Document.original_filename.ilike(like),
+                           Document.description.ilike(like), Document.id.in_(tagged)))
+    if category_id: qs = qs.filter(Document.category_id == category_id)
+    if folder_id: qs = qs.filter(Document.folder_id == folder_id)
+    if favorite: qs = qs.filter(Document.id.in_(db.query(Favorite.document_id).filter_by(user_id=u.id)))
+    if date_from: qs = qs.filter(Document.created_at >= datetime.combine(date_from, datetime.min.time()))
+    if date_to: qs = qs.filter(Document.created_at < datetime.combine(date_to + timedelta(days=1), datetime.min.time()))
+    total = qs.count()
+    if recent: qs = qs.filter(Document.last_viewed_at.isnot(None)).order_by(Document.last_viewed_at.desc())
+    else:
+        col = {"name": func.lower(Document.title), "date": Document.created_at, "size": Document.size,
+               "category": Document.category_id}.get(sort, Document.created_at)
+        qs = qs.order_by(col.asc() if order == "asc" else col.desc())
+    return {"total": total, "items": docs_out(db, u.id, qs.offset(offset).limit(min(limit, 200)).all())}
+
+@app.get("/api/documents/{id}")
+def doc_get(id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    d = owned(db, Document, u.id, id); d.last_viewed_at = datetime.utcnow(); db.commit()
+    return docs_out(db, u.id, [d])[0]
+
+class DocPatch(BaseModel):
+    title: Optional[str] = Field(None, min_length=1, max_length=255)
+    description: Optional[str] = None; category_id: Optional[int] = None
+    folder_id: Optional[int] = None; tags: Optional[List[str]] = None
+    clear_folder: bool = False
+
+@app.patch("/api/documents/{id}")
+def doc_patch(id: int, b: DocPatch, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    d = owned(db, Document, u.id, id)
+    if b.title is not None: d.title = b.title
+    if b.description is not None: d.description = b.description
+    if b.category_id is not None:
+        if not db.get(Category, b.category_id): raise HTTPException(422, "Bad category")
+        d.category_id = b.category_id
+    if b.clear_folder: d.folder_id = None
+    elif b.folder_id is not None: owned(db, Folder, u.id, b.folder_id); d.folder_id = b.folder_id
+    if b.tags is not None: set_tags(db, u.id, d.id, parse_tags(",".join(b.tags)))
+    db.commit(); return docs_out(db, u.id, [d])[0]
+
+@app.get("/api/documents/{id}/file")
+def doc_file(id: int, download: bool = False, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    return send_file(u.id, owned(db, Document, u.id, id), not download)
+
+@app.post("/api/documents/{id}/favorite")
+def doc_fav(id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    owned(db, Document, u.id, id)
+    f = db.query(Favorite).filter_by(user_id=u.id, document_id=id).first()
+    if f: db.delete(f)
+    else: db.add(Favorite(user_id=u.id, document_id=id))
+    db.commit(); return {"favorite": not f}
+
+@app.delete("/api/documents/{id}")
+def doc_del(id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    d = owned(db, Document, u.id, id); name = d.stored_name; db.delete(d); db.commit(); rm_file(u.id, name); return {"ok": True}
+
+# ---------- payments ----------
+PAY_CATS = ["Rent", "Electricity", "Water", "Internet", "Mobile Recharge", "Shopping", "Education", "Travel",
+            "Insurance", "EMI/Loan", "Subscription", "Medical", "Other"]
+STATUSES = ["Paid", "Pending", "Failed"]
+
+class PayIn(BaseModel):
+    transaction_id: Optional[str] = Field(None, max_length=40)
+    payment_date: date; description: str = Field(min_length=1, max_length=255)
+    category: str; amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+    method: str = ""; reference: str = ""; status: str = "Paid"; notes: str = ""
+
+def check_pay(b):
+    if b.category not in PAY_CATS: raise HTTPException(422, "Invalid payment category")
+    if b.status not in STATUSES: raise HTTPException(422, "Invalid status")
+
+def pay_out(db, p):
+    r = db.query(PaymentReceipt).filter_by(payment_id=p.id).first()
+    return {"id": p.id, "transaction_id": p.transaction_id, "payment_date": p.payment_date, "description": p.description,
+            "category": p.category, "amount": p.amount, "method": p.method, "reference": p.reference,
+            "status": p.status, "notes": p.notes, "receipt": {"id": r.id, "filename": r.original_filename} if r else None}
+
+def pay_query(db, uid, q="", status=None, category=None, date_from=None, date_to=None, month=None, year=None):
+    qs = db.query(Payment).filter(Payment.user_id == uid)
+    if q:
+        like = f"%{q}%"
+        qs = qs.filter(or_(Payment.description.ilike(like), Payment.transaction_id.ilike(like), Payment.reference.ilike(like)))
+    if status: qs = qs.filter(Payment.status == status)
+    if category: qs = qs.filter(Payment.category == category)
+    if date_from: qs = qs.filter(Payment.payment_date >= date_from)
+    if date_to: qs = qs.filter(Payment.payment_date <= date_to)
+    if month: qs = qs.filter(func.extract("month", Payment.payment_date) == month)
+    if year: qs = qs.filter(func.extract("year", Payment.payment_date) == year)
+    return qs
+
+@app.get("/api/payments")
+def pay_list(q: str = "", status: Optional[str] = None, category: Optional[str] = None, date_from: Optional[date] = None,
+             date_to: Optional[date] = None, month: Optional[int] = None, year: Optional[int] = None, sort: str = "date",
+             order: str = "desc", limit: int = 50, offset: int = 0, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    qs = pay_query(db, u.id, q, status, category, date_from, date_to, month, year)
+    col = {"date": Payment.payment_date, "amount": Payment.amount, "description": func.lower(Payment.description),
+           "status": Payment.status}.get(sort, Payment.payment_date)
+    total = qs.count()
+    rows = qs.order_by(col.asc() if order == "asc" else col.desc(), Payment.id.desc()).offset(offset).limit(min(limit, 200)).all()
+    return {"total": total, "items": [pay_out(db, p) for p in rows]}
+
+@app.post("/api/payments")
+def pay_add(b: PayIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    check_pay(b)
+    tid = b.transaction_id or "TXN-" + uuid.uuid4().hex[:10].upper()
+    if db.query(Payment).filter_by(user_id=u.id, transaction_id=tid).first(): raise HTTPException(409, "Transaction ID already exists")
+    p = Payment(user_id=u.id, **{**b.model_dump(), "transaction_id": tid}); db.add(p); db.commit(); return pay_out(db, p)
+
+@app.put("/api/payments/{id}")
+def pay_edit(id: int, b: PayIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    check_pay(b); p = owned(db, Payment, u.id, id)
+    data = b.model_dump(); tid = data.pop("transaction_id") or p.transaction_id
+    if tid != p.transaction_id and db.query(Payment).filter_by(user_id=u.id, transaction_id=tid).first():
+        raise HTTPException(409, "Transaction ID already exists")
+    for k, v in data.items(): setattr(p, k, v)
+    p.transaction_id = tid; db.commit(); return pay_out(db, p)
+
+@app.patch("/api/payments/{id}/status")
+def pay_status(id: int, status: str, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    if status not in STATUSES: raise HTTPException(422, "Invalid status")
+    p = owned(db, Payment, u.id, id); p.status = status; db.commit(); return pay_out(db, p)
+
+@app.delete("/api/payments/{id}")
+def pay_del(id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    p = owned(db, Payment, u.id, id)
+    names = [r.stored_name for r in db.query(PaymentReceipt).filter_by(payment_id=id)]
+    db.delete(p); db.commit()
+    for n in names: rm_file(u.id, n)
+    return {"ok": True}
+
+@app.put("/api/payments/{id}/receipt")
+async def receipt_put(id: int, file: UploadFile = File(...), u: User = Depends(current_user), db: Session = Depends(get_db)):
+    owned(db, Payment, u.id, id)
+    info = await save_upload(file, u.id); info.pop("sha256")
+    for r in db.query(PaymentReceipt).filter_by(payment_id=id):
+        rm_file(u.id, r.stored_name); db.delete(r)
+    db.add(PaymentReceipt(user_id=u.id, payment_id=id, **info)); db.commit()
+    return pay_out(db, db.get(Payment, id))
+
+@app.get("/api/payments/{id}/receipt")
+def receipt_get(id: int, download: bool = False, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    owned(db, Payment, u.id, id)
+    r = db.query(PaymentReceipt).filter_by(payment_id=id).first()
+    if not r: raise HTTPException(404, "No receipt")
+    return send_file(u.id, r, not download)
+
+@app.delete("/api/payments/{id}/receipt")
+def receipt_del(id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    owned(db, Payment, u.id, id)
+    for r in db.query(PaymentReceipt).filter_by(payment_id=id): rm_file(u.id, r.stored_name); db.delete(r)
+    db.commit(); return {"ok": True}
+
+# ---------- dashboard, reports, search ----------
+@app.get("/api/dashboard")
+def dashboard(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    paid = db.query(func.coalesce(func.sum(Payment.amount), 0)).filter_by(user_id=u.id, status="Paid").scalar()
+    pend = db.query(func.count()).select_from(Payment).filter_by(user_id=u.id, status="Pending").scalar()
+    docs = db.query(Document).filter_by(user_id=u.id).order_by(Document.created_at.desc()).limit(5).all()
+    pays = db.query(Payment).filter_by(user_id=u.id).order_by(Payment.payment_date.desc(), Payment.id.desc()).limit(5).all()
+    return {"total_documents": db.query(Document).filter_by(user_id=u.id).count(),
+            "total_payments": db.query(Payment).filter_by(user_id=u.id).count(),
+            "total_paid": paid, "pending_payments": pend,
+            "storage_bytes": (db.query(func.coalesce(func.sum(Document.size), 0)).filter_by(user_id=u.id).scalar()
+                              + db.query(func.coalesce(func.sum(PaymentReceipt.size), 0)).filter_by(user_id=u.id).scalar()),
+            "recent_documents": docs_out(db, u.id, docs), "recent_payments": [pay_out(db, p) for p in pays]}
+
+@app.get("/api/reports/summary")
+def report(start: Optional[date] = None, end: Optional[date] = None, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    today = date.today(); start = start or date(today.year, 1, 1); end = end or today
+    base = pay_query(db, u.id, date_from=start, date_to=end)
+    paid = base.filter(Payment.status == "Paid")
+    def grp(col, qs):
+        return [{"label": k or "Unspecified", "total": v, "count": c} for k, v, c in
+                qs.with_entities(col, func.sum(Payment.amount), func.count()).group_by(col).order_by(func.sum(Payment.amount).desc())]
+    ym = func.to_char(Payment.payment_date, "YYYY-MM")
+    return {"start": start, "end": end,
+            "total_paid": paid.with_entities(func.coalesce(func.sum(Payment.amount), 0)).scalar(),
+            "by_month": sorted(grp(ym, paid), key=lambda r: r["label"]),
+            "by_year": sorted(grp(func.to_char(Payment.payment_date, "YYYY"), paid), key=lambda r: r["label"]),
+            "by_category": grp(Payment.category, paid), "by_method": grp(Payment.method, paid),
+            "by_status": grp(Payment.status, base)}
+
+@app.get("/api/reports/export")
+def export(format: str, start: Optional[date] = None, end: Optional[date] = None, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    today = date.today(); start = start or date(today.year, 1, 1); end = end or today
+    rows = pay_query(db, u.id, date_from=start, date_to=end).order_by(Payment.payment_date).all()
+    head = ["Date", "Transaction ID", "Description", "Category", "Method", "Reference", "Status", "Amount"]
+    data = [[str(p.payment_date), p.transaction_id, p.description, p.category, p.method, p.reference, p.status, float(p.amount)] for p in rows]
+    buf = io.BytesIO(); name = f"vault-report-{start}-{end}"
+    if format == "xlsx":
+        from openpyxl import Workbook
+        wb = Workbook(); ws = wb.active; ws.title = "Payments"; ws.append(head)
+        for r in data: ws.append(r)
+        wb.save(buf); mt, ext = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"
+    elif format == "pdf":
+        from reportlab.lib.pagesizes import A4, landscape
+        from reportlab.lib import colors
+        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph
+        from reportlab.lib.styles import getSampleStyleSheet
+        t = Table([head] + [[*r[:7], f"{r[7]:.2f}"] for r in data] + [[""] * 6 + ["Total paid", f"{sum(r[7] for r in data if r[6] == 'Paid'):.2f}"]], repeatRows=1)
+        t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0B1F4D")), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                               ("FONTSIZE", (0, 0), (-1, -1), 8), ("GRID", (0, 0), (-1, -1), 0.25, colors.grey)]))
+        SimpleDocTemplate(buf, pagesize=landscape(A4)).build([Paragraph(f"My Personal Vault - Payments {start} to {end}", getSampleStyleSheet()["Title"]), t])
+        mt, ext = "application/pdf", "pdf"
+    else: raise HTTPException(422, "format must be xlsx or pdf")
+    buf.seek(0)
+    return StreamingResponse(buf, media_type=mt, headers={"Content-Disposition": f'attachment; filename="{name}.{ext}"'})
+
+@app.get("/api/search")
+def search(q: str, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    if len(q.strip()) < 2: return {"documents": [], "payments": [], "folders": []}
+    like = f"%{q.strip()}%"
+    cat_ids = [c.id for c in db.query(Category).filter(Category.name.ilike(like))]
+    fol = db.query(Folder).filter(Folder.user_id == u.id, Folder.name.ilike(like)).all()
+    docs = db.query(Document).filter(Document.user_id == u.id, or_(
+        Document.title.ilike(like), Document.original_filename.ilike(like), Document.category_id.in_(cat_ids),
+        Document.folder_id.in_([f.id for f in fol]))).limit(20).all()
+    return {"documents": docs_out(db, u.id, docs), "folders": [{"id": f.id, "name": f.name} for f in fol],
+            "payments": [pay_out(db, p) for p in pay_query(db, u.id, q.strip()).limit(20)]}
+
+# ---------- backup & restore ----------
+@app.get("/api/backups")
+def backups(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    return [{"id": b.id, "filename": b.filename, "size": b.size, "status": b.status, "created_at": b.created_at}
+            for b in db.query(BackupHistory).filter_by(user_id=u.id).order_by(BackupHistory.created_at.desc()).limit(50)]
+
+def make_backup(db, uid):
+    fname = f"vault-{datetime.utcnow():%Y%m%d-%H%M%S}.vault"
+    blob = bk.build(db, uid)
+    d = os.path.join(settings.backup_dir, str(uid)); os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, fname), "wb") as f: f.write(blob)
+    b = BackupHistory(user_id=uid, filename=fname, size=len(blob)); db.add(b); db.commit(); return b
+
+@app.post("/api/backups")
+@limiter.limit("10/hour")
+def backup_create(request: Request, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    b = make_backup(db, u.id); return {"id": b.id, "filename": b.filename, "size": b.size, "created_at": b.created_at}
+
+@app.get("/api/backups/{id}/download")
+def backup_dl(id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    b = owned(db, BackupHistory, u.id, id)
+    p = os.path.join(settings.backup_dir, str(u.id), os.path.basename(b.filename))
+    if not os.path.exists(p): raise HTTPException(404, "Backup file missing")
+    return FileResponse(p, filename=b.filename, media_type="application/octet-stream")
+
+@app.post("/api/backups/restore")
+@limiter.limit("5/hour")
+async def backup_restore(request: Request, file: UploadFile = File(...), passphrase: str = Form(""),
+                         u: User = Depends(current_user), db: Session = Depends(get_db)):
+    blob = await file.read()
+    if len(blob) > 2 * 1024**3: raise HTTPException(413, "Backup too large")
+    make_backup(db, u.id)  # safety snapshot of current state before overwriting
+    try: bk.restore(db, u.id, blob, passphrase or None)
+    except ValueError as e: db.rollback(); raise HTTPException(400, str(e))
+    return {"ok": True}
+
+@app.get("/api/health")
+def health(): return {"ok": True}

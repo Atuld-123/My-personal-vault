@@ -1,0 +1,16 @@
+@tailwind base; @tailwind components; @tailwind utilities;
+html, body, #root { height: 100%; }
+body { @apply bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased; overscroll-behavior-y: none; -webkit-tap-highlight-color: transparent; }
+:root { color-scheme: light; } .dark { color-scheme: dark; }
+@layer components {
+  .card { @apply rounded-2xl border border-slate-100 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900; }
+  .btn { @apply inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl px-4 text-sm font-medium transition active:scale-[.97] disabled:opacity-50; }
+  .btn-primary { @apply btn bg-gradient-to-br from-navy-700 to-navy text-white shadow-md shadow-navy/20 dark:from-blue-600 dark:to-blue-700; }
+  .btn-ghost { @apply btn border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200; }
+  .btn-danger { @apply btn bg-red-600 text-white; }
+  .input { @apply min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 text-base outline-none focus:border-navy-700 focus:ring-2 focus:ring-navy/20 dark:border-slate-700 dark:bg-slate-900 dark:focus:border-blue-500; }
+  .label { @apply mb-1 block text-xs font-medium text-slate-500 dark:text-slate-400; }
+  .chip { @apply inline-flex min-h-[36px] shrink-0 items-center rounded-full border border-slate-200 px-3 text-sm dark:border-slate-700; }
+  .chip-on { @apply border-navy bg-navy text-white dark:border-blue-600 dark:bg-blue-600; }
+}
+.no-scrollbar::-webkit-scrollbar { display: none; } .no-scrollbar { scrollbar-width: none; }

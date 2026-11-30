@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+sqlalchemy>=2.0
+psycopg2-binary
+pydantic-settings
+email-validator
+python-multipart
+pyjwt
+argon2-cffi
+cryptography
+slowapi
+openpyxl
+reportlab

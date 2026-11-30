@@ -1,0 +1,25 @@
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment: { POSTGRES_USER: vault, POSTGRES_PASSWORD: "${DB_PASSWORD}", POSTGRES_DB: vault }
+    volumes: [pgdata:/var/lib/postgresql/data]
+  api:
+    build: ./backend
+    restart: unless-stopped
+    env_file: ./backend/.env
+    environment: { DATABASE_URL: "postgresql+psycopg2://vault:${DB_PASSWORD}@db:5432/vault" }
+    depends_on: [db]
+    volumes: [vaultdata:/data]
+  web:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on: [api]
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment: { DOMAIN: "${DOMAIN:-localhost}" }
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", caddydata:/data]
+    depends_on: [web]
+volumes: { pgdata: {}, vaultdata: {}, caddydata: {} }
