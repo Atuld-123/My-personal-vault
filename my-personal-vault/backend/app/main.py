@@ -431,6 +431,8 @@ def dashboard(u: User = Depends(current_user), db: Session = Depends(get_db)):
     return {"total_documents": db.query(Document).filter_by(user_id=u.id).count(),
             "total_payments": db.query(Payment).filter_by(user_id=u.id).count(),
             "total_paid": paid, "pending_payments": pend,
+            "client_pending": _client_pending(db, u.id),
+            "due_reminders": db.query(Reminder).filter_by(user_id=u.id, status="due").count(),
             "storage_bytes": (db.query(func.coalesce(func.sum(Document.size), 0)).filter_by(user_id=u.id).scalar()
                               + db.query(func.coalesce(func.sum(PaymentReceipt.size), 0)).filter_by(user_id=u.id).scalar()),
             "recent_documents": docs_out(db, u.id, docs), "recent_payments": [pay_out(db, p) for p in pays]}
