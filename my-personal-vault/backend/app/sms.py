@@ -21,10 +21,10 @@ def normalize_phone(raw: str) -> str:
 def totals(db, client_id):
     rows = dict(db.query(ClientEntry.kind, func.coalesce(func.sum(ClientEntry.amount), 0)).filter(ClientEntry.client_id == client_id).group_by(ClientEntry.kind).all())
     b, r = Decimal(rows.get("billed", 0)), Decimal(rows.get("received", 0))
-    return b, r, b - r
+    return b, r, max(b - r, Decimal(0))
 
 def message_for(client, owner, billed, received, template=""):
-    pending = billed - received
+    pending = max(billed - received, Decimal(0))
     if template.strip():
         return (template.replace("{name}", client.name).replace("{pending}", f"{pending:,.2f}")
                 .replace("{received}", f"{received:,.2f}").replace("{billed}", f"{billed:,.2f}"))

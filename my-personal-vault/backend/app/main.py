@@ -551,9 +551,9 @@ def _tot(db, uid):
     return out
 
 def _client_pending(db, uid):
-    return sum((v.get("billed", 0) - v.get("received", 0) for v in _tot(db, uid).values()), Decimal(0))
+    return sum((max(v.get("billed", 0) - v.get("received", 0), Decimal(0)) for v in _tot(db, uid).values()), Decimal(0))
 
-def _crow(c, b, r): return {"id": c.id, "name": c.name, "phone": c.phone, "notes": c.notes, "billed": b, "received": r, "pending": b - r}
+def _crow(c, b, r): return {"id": c.id, "name": c.name, "phone": c.phone, "notes": c.notes, "billed": b, "received": r, "pending": max(b - r, Decimal(0))}
 
 @app.get("/api/clients")
 def clients(u: User = Depends(current_user), db: Session = Depends(get_db)):
