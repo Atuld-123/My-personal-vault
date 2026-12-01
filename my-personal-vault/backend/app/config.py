@@ -11,5 +11,11 @@ class Settings(BaseSettings):
     max_upload_mb: int = 25
     allow_registration: bool = False
     cors_origins: str = "http://localhost:5173"
+    sms_provider: str = ""  # "twilio" to send SMS automatically; empty = manual one-tap SMS
+    twilio_sid: str = ""
+    twilio_token: str = ""
+    twilio_from: str = ""
+    default_country_code: str = "+91"
+    currency_label: str = "Rs"
 
 settings = Settings()

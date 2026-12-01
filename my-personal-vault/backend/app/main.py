@@ -15,7 +15,8 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
-from . import backup as bk
+import threading
+from . import backup as bk, sms
 from .config import settings
 from .db import *
 
@@ -526,6 +527,109 @@ async def backup_restore(request: Request, file: UploadFile = File(...), passphr
 
 @app.get("/api/health")
 def health(): return {"ok": True}
+
+# ---------- clients, amounts and SMS reminders ----------
+@app.on_event("startup")
+def _start_scheduler():
+    threading.Thread(target=sms.run_scheduler, daemon=True).start()
+
+class ClientIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120); phone: str = Field(min_length=6, max_length=20); notes: str = Field("", max_length=1000)
+class EntryIn(BaseModel):
+    kind: str; amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2); entry_date: date; note: str = Field("", max_length=255)
+class RemIn(BaseModel):
+    send_at: datetime; repeat: str = "none"; message: str = Field("", max_length=500)
+
+def _phone(raw):
+    try: return sms.normalize_phone(raw)
+    except ValueError as e: raise HTTPException(422, str(e))
+
+def _tot(db, uid):
+    out = {}
+    for cid, kind, s in db.query(ClientEntry.client_id, ClientEntry.kind, func.sum(ClientEntry.amount)).filter(ClientEntry.user_id == uid).group_by(ClientEntry.client_id, ClientEntry.kind):
+        out.setdefault(cid, {})[kind] = s
+    return out
+
+def _client_pending(db, uid):
+    return sum((v.get("billed", 0) - v.get("received", 0) for v in _tot(db, uid).values()), Decimal(0))
+
+def _crow(c, b, r): return {"id": c.id, "name": c.name, "phone": c.phone, "notes": c.notes, "billed": b, "received": r, "pending": b - r}
+
+@app.get("/api/clients")
+def clients(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    t = _tot(db, u.id)
+    nxt = dict(db.query(Reminder.client_id, func.min(Reminder.send_at)).filter(Reminder.user_id == u.id, Reminder.status.in_(("scheduled", "due"))).group_by(Reminder.client_id).all())
+    rows = []
+    for c in db.query(Client).filter_by(user_id=u.id).order_by(Client.name):
+        x = t.get(c.id, {}); rows.append({**_crow(c, x.get("billed", Decimal(0)), x.get("received", Decimal(0))), "next_reminder": nxt.get(c.id)})
+    return {"items": rows, "total_billed": sum((r["billed"] for r in rows), Decimal(0)), "total_received": sum((r["received"] for r in rows), Decimal(0)),
+            "total_pending": sum((r["pending"] for r in rows), Decimal(0))}
+
+@app.post("/api/clients")
+def client_add(b: ClientIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    c = Client(user_id=u.id, name=b.name.strip(), phone=_phone(b.phone), notes=b.notes); db.add(c); db.commit(); return _crow(c, Decimal(0), Decimal(0))
+
+@app.put("/api/clients/{id}")
+def client_edit(id: int, b: ClientIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    c = owned(db, Client, u.id, id); c.name, c.phone, c.notes = b.name.strip(), _phone(b.phone), b.notes; db.commit()
+    x, y, _ = sms.totals(db, id); return _crow(c, x, y)
+
+@app.delete("/api/clients/{id}")
+def client_del(id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    db.delete(owned(db, Client, u.id, id)); db.commit(); return {"ok": True}
+
+@app.get("/api/clients/{id}")
+def client_get(id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    c = owned(db, Client, u.id, id); b, r, _ = sms.totals(db, id)
+    ents = [{"id": e.id, "kind": e.kind, "amount": e.amount, "entry_date": e.entry_date, "note": e.note}
+            for e in db.query(ClientEntry).filter_by(client_id=id).order_by(ClientEntry.entry_date.desc(), ClientEntry.id.desc())]
+    rems = [{"id": x.id, "send_at": x.send_at, "repeat": x.repeat, "message": x.message, "status": x.status, "last_sent_at": x.last_sent_at, "last_error": x.last_error}
+            for x in db.query(Reminder).filter_by(client_id=id).order_by(Reminder.send_at.desc())]
+    return {**_crow(c, b, r), "entries": ents, "reminders": rems, "default_message": sms.message_for(c, u.name, b, r)}
+
+@app.post("/api/clients/{id}/entries")
+def entry_add(id: int, b: EntryIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    owned(db, Client, u.id, id)
+    if b.kind not in ("billed", "received"): raise HTTPException(422, "kind must be billed or received")
+    e = ClientEntry(user_id=u.id, client_id=id, **b.model_dump()); db.add(e); db.commit(); return {"id": e.id}
+
+@app.delete("/api/entries/{id}")
+def entry_del(id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    db.delete(owned(db, ClientEntry, u.id, id)); db.commit(); return {"ok": True}
+
+@app.post("/api/clients/{id}/reminders")
+def rem_add(id: int, b: RemIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    owned(db, Client, u.id, id)
+    if b.repeat not in ("none", "daily", "weekly", "monthly"): raise HTTPException(422, "Invalid repeat")
+    t = b.send_at.astimezone(timezone.utc).replace(tzinfo=None) if b.send_at.tzinfo else b.send_at
+    if t < datetime.utcnow() - timedelta(minutes=1): raise HTTPException(422, "Pick a time in the future")
+    r = Reminder(user_id=u.id, client_id=id, send_at=t, repeat=b.repeat, message=b.message); db.add(r); db.commit(); return {"id": r.id}
+
+@app.delete("/api/reminders/{id}")
+def rem_del(id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    db.delete(owned(db, Reminder, u.id, id)); db.commit(); return {"ok": True}
+
+@app.get("/api/reminders/due")
+def rem_due(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    out = []
+    for r in db.query(Reminder).filter_by(user_id=u.id, status="due").order_by(Reminder.send_at):
+        c = db.get(Client, r.client_id); b, rc, p = sms.totals(db, c.id)
+        out.append({"id": r.id, "client_id": c.id, "client": c.name, "phone": c.phone, "pending": p, "message": sms.message_for(c, u.name, b, rc, r.message)})
+    return out
+
+@app.post("/api/reminders/{id}/mark-sent")
+def rem_marked(id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    sms.finish(owned(db, Reminder, u.id, id)); db.commit(); return {"ok": True}
+
+@app.post("/api/clients/{id}/send-now")
+@limiter.limit("20/hour")
+def send_now(request: Request, id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    c = owned(db, Client, u.id, id); b, r, p = sms.totals(db, id)
+    if p <= 0: raise HTTPException(400, "Nothing is pending for this client")
+    msg = sms.message_for(c, u.name, b, r)
+    try: sms.send_sms(c.phone, msg); return {"sent": True}
+    except sms.NotConfigured: return {"sent": False, "phone": c.phone, "message": msg}
+    except Exception as e: raise HTTPException(502, str(e))
 
 # The Render image bundles the Vite build into /srv/static. Keep this mount last
 # so API routes above take precedence, while React Router paths serve index.html.

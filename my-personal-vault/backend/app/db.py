@@ -118,3 +118,34 @@ class AppSetting(Base):
 CATEGORIES = ["Personal Documents", "Identity Documents", "Education Certificates", "Job Documents",
               "Salary Slips", "Bank Statements", "Payment Receipts", "Insurance", "Property Documents",
               "Medical Records", "Other Documents"]
+
+class Client(Base):
+    __tablename__ = "clients"
+    id = Column(Integer, primary_key=True); user_id = UID()
+    name = Column(String(120), nullable=False)
+    phone = Column(String(20), nullable=False)
+    notes = Column(Text, default="")
+    created_at = Column(DateTime, **_now)
+
+class ClientEntry(Base):  # kind: billed (amount due from client) | received (amount paid by client)
+    __tablename__ = "client_entries"
+    id = Column(Integer, primary_key=True); user_id = UID()
+    client_id = Column(Integer, ForeignKey("clients.id", ondelete="CASCADE"), nullable=False, index=True)
+    kind = Column(String(10), nullable=False)
+    amount = Column(Numeric(12, 2), nullable=False)
+    entry_date = Column(Date, nullable=False)
+    note = Column(String(255), default="")
+    created_at = Column(DateTime, **_now)
+
+class Reminder(Base):  # status: scheduled | due (needs manual send) | sent | failed | done
+    __tablename__ = "reminders"
+    id = Column(Integer, primary_key=True); user_id = UID()
+    client_id = Column(Integer, ForeignKey("clients.id", ondelete="CASCADE"), nullable=False, index=True)
+    send_at = Column(DateTime, nullable=False)  # naive UTC
+    repeat = Column(String(10), default="none")
+    message = Column(Text, default="")
+    status = Column(String(10), default="scheduled")
+    last_sent_at = Column(DateTime)
+    last_error = Column(String(255), default="")
+    created_at = Column(DateTime, **_now)
+    __table_args__ = (Index("ix_rem_status_time", "status", "send_at"),)

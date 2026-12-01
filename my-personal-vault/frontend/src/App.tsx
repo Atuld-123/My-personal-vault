@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, FormEvent } from 'react'
 import { NavLink, Outlet, Route, Routes, useLocation, Navigate } from 'react-router-dom'
-import { Home as HomeIcon, FileText, Wallet, BarChart3, User as UserIcon, PanelLeftClose, PanelLeftOpen, Upload, ShieldCheck, Fingerprint, Eye, EyeOff } from 'lucide-react'
+import { Home as HomeIcon, FileText, Wallet, BarChart3, User as UserIcon, PanelLeftClose, PanelLeftOpen, Upload, Users, ShieldCheck, Fingerprint, Eye, EyeOff } from 'lucide-react'
 import { useAuth } from './auth'
 import { api, setToken } from './api'
 import { useToast } from './ui'
@@ -13,6 +13,7 @@ import Payments from './pages/Payments'
 import Reports from './pages/Reports'
 import Profile from './pages/Profile'
 import Search from './pages/Search'
+import { Clients, ClientDetail } from './pages/Clients'
 
 const NAV = [{ to: '/', label: 'Home', Icon: HomeIcon }, { to: '/documents', label: 'Documents', Icon: FileText }, { to: '/payments', label: 'Payments', Icon: Wallet },
   { to: '/reports', label: 'Reports', Icon: BarChart3 }, { to: '/profile', label: 'Profile', Icon: UserIcon }]
@@ -88,7 +89,8 @@ function Shell() {
     <aside className={`hidden shrink-0 flex-col border-r border-slate-100 bg-white p-3 dark:border-slate-800 dark:bg-slate-900 md:flex ${collapsed ? 'w-[72px]' : 'w-60'}`}>
       <div className="mb-4 flex items-center gap-2 px-1"><img src="/icon-192.png" className="h-9 w-9 rounded-xl" alt="" />{!collapsed && <span className="font-semibold">My Vault</span>}</div>
       <nav className="flex-1 space-y-1">{NAV.map(n => <NavLink key={n.to} to={n.to} end={n.to === '/'} className={link(collapsed)} title={n.label}><n.Icon size={20} />{!collapsed && n.label}</NavLink>)}
-        <NavLink to="/upload" className={link(collapsed)} title="Upload"><Upload size={20} />{!collapsed && 'Upload'}</NavLink></nav>
+        <NavLink to="/upload" className={link(collapsed)} title="Upload"><Upload size={20} />{!collapsed && 'Upload'}</NavLink>
+        <NavLink to="/clients" className={link(collapsed)} title="Clients"><Users size={20} />{!collapsed && 'Clients'}</NavLink></nav>
       <button className="btn-ghost" aria-label="Toggle sidebar" onClick={() => { setCollapsed(!collapsed); localStorage.setItem('vault_sidebar', collapsed ? '0' : '1') }}>{collapsed ? <PanelLeftOpen size={18} /> : <><PanelLeftClose size={18} /> Collapse</>}</button>
       {!collapsed && <p className="mt-3 truncate px-1 text-xs text-slate-400">{user?.email}</p>}
     </aside>
@@ -105,6 +107,7 @@ export default function App() {
   if (!user) return <AuthScreen />
   return <Routes><Route element={<Shell />}>
     <Route index element={<Home />} /><Route path="documents" element={<Documents />} /><Route path="upload" element={<UploadPage />} /><Route path="doc/:id" element={<Viewer />} />
+    <Route path="clients" element={<Clients />} /><Route path="clients/:id" element={<ClientDetail />} />
     <Route path="payments" element={<Payments />} /><Route path="reports" element={<Reports />} /><Route path="profile" element={<Profile />} /><Route path="profile/:section" element={<Profile />} />
     <Route path="search" element={<Search />} /><Route path="*" element={<Navigate to="/" />} /></Route></Routes>
 }

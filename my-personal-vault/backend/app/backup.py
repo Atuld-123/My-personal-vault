@@ -6,9 +6,9 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from sqlalchemy import text
 from .config import settings
-from .db import (Folder, Tag, Document, DocTag, Favorite, Payment, PaymentReceipt, AppSetting)
+from .db import (Folder, Tag, Document, DocTag, Favorite, Payment, PaymentReceipt, AppSetting, Client, ClientEntry, Reminder)
 
-MODELS = [Folder, Tag, Document, DocTag, Favorite, Payment, PaymentReceipt, AppSetting]
+MODELS = [Folder, Tag, Document, DocTag, Favorite, Payment, PaymentReceipt, AppSetting, Client, ClientEntry, Reminder]
 MAGIC = b"VAULTBK1"
 
 def user_dir(uid):

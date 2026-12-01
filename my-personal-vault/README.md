@@ -19,3 +19,9 @@ Frontend: `cd frontend && npm install && npm run dev` (proxies /api to localhost
 - PIN, biometric prompt, and auto-lock are convenience gates in the browser; the active bearer token remains in browser storage. They are not a replacement for signing out or securing the device.
 - Password reset: POST /api/auth/reset-password with your email and RESET_SECRET (only you hold it).
 - Schema is created on startup. Add Alembic before changing the schema later.
+
+## Clients, dues and SMS reminders
+- Open **Clients** from the app menu to add clients and track billed and received amounts.
+- Schedule one-time or repeating reminders. With the default configuration, a reminder becomes due and opens the phone messaging app with the SMS text ready; the user taps **Sent** after sending it.
+- Automatic SMS is optional and requires Twilio credentials in the hosting environment (`SMS_PROVIDER=twilio`, `TWILIO_SID`, `TWILIO_TOKEN`, `TWILIO_FROM`). It stays disabled by default.
+- Client records, entries and reminders are included in encrypted backups. On Render Free, scheduled reminders may run late while the service is asleep.
