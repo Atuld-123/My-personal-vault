@@ -457,21 +457,45 @@ def export(format: str, start: Optional[date] = None, end: Optional[date] = None
     rows = pay_query(db, u.id, date_from=start, date_to=end).order_by(Payment.payment_date).all()
     head = ["Date", "Transaction ID", "Description", "Category", "Method", "Reference", "Status", "Amount"]
     data = [[str(p.payment_date), p.transaction_id, p.description, p.category, p.method, p.reference, p.status, float(p.amount)] for p in rows]
+    client_totals = _tot(db, u.id)
+    ledger_data = []
+    for client in db.query(Client).filter_by(user_id=u.id).order_by(Client.name):
+        values = client_totals.get(client.id, {})
+        billed, received = values.get("billed", Decimal(0)), values.get("received", Decimal(0))
+        pending = max(billed - received, Decimal(0))
+        ledger_data.append([client.name, float(billed), float(received), float(pending)])
+    ledger_total = [sum(row[i] for row in ledger_data) for i in range(1, 4)]
     buf = io.BytesIO(); name = f"vault-report-{start}-{end}"
     if format == "xlsx":
         from openpyxl import Workbook
         wb = Workbook(); ws = wb.active; ws.title = "Payments"; ws.append(head)
         for r in data: ws.append(r)
+        ledger = wb.create_sheet("Client Ledger")
+        ledger.append(["Client Balance Ledger (lifetime)"])
+        ledger.append(["Billed = amount to collect | Received = amount collected | Pending = Billed - Received (minimum 0)"])
+        ledger.append(["Client", "Billed", "Received", "Pending"])
+        for row in ledger_data: ledger.append(row)
+        ledger.append(["Total", *ledger_total])
         wb.save(buf); mt, ext = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"
     elif format == "pdf":
         from reportlab.lib.pagesizes import A4, landscape
         from reportlab.lib import colors
-        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph
+        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
         from reportlab.lib.styles import getSampleStyleSheet
         t = Table([head] + [[*r[:7], f"{r[7]:.2f}"] for r in data] + [[""] * 6 + ["Total paid", f"{sum(r[7] for r in data if r[6] == 'Paid'):.2f}"]], repeatRows=1)
         t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0B1F4D")), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
                                ("FONTSIZE", (0, 0), (-1, -1), 8), ("GRID", (0, 0), (-1, -1), 0.25, colors.grey)]))
-        SimpleDocTemplate(buf, pagesize=landscape(A4)).build([Paragraph(f"My Personal Vault - Payments {start} to {end}", getSampleStyleSheet()["Title"]), t])
+        lh = ["Client", "Billed", "Received", "Pending"]
+        lt = Table([lh] + [[row[0], *(f"{value:.2f}" for value in row[1:])] for row in ledger_data]
+                   + [["Total", *(f"{value:.2f}" for value in ledger_total)]], repeatRows=1)
+        lt.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0B1F4D")), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                                ("FONTSIZE", (0, 0), (-1, -1), 8), ("GRID", (0, 0), (-1, -1), 0.25, colors.grey)]))
+        styles = getSampleStyleSheet()
+        story = [Paragraph(f"My Personal Vault - Payments {start} to {end}", styles["Title"]), t, Spacer(1, 18),
+                 Paragraph("Client Balance Ledger (lifetime)", styles["Heading2"]),
+                 Paragraph("Billed = amount to collect | Received = amount collected | Pending = Billed - Received (minimum 0)", styles["Normal"]),
+                 Spacer(1, 8), lt]
+        SimpleDocTemplate(buf, pagesize=landscape(A4)).build(story)
         mt, ext = "application/pdf", "pdf"
     else: raise HTTPException(422, "format must be xlsx or pdf")
     buf.seek(0)
