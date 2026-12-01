@@ -43,4 +43,5 @@ export function xhrUpload(path: string, form: FormData, onProgress: (p: number) 
 export const currency = () => localStorage.getItem('vault_currency') || 'INR'
 export const money = (n: number) => new Intl.NumberFormat(undefined, { style: 'currency', currency: currency(), maximumFractionDigits: 2 }).format(n || 0)
 export const fmtDate = (s?: string | null) => s ? new Date(s.length === 10 ? s + 'T00:00:00' : s + 'Z').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : ''
+export const fmtDT = (s?: string | null) => s ? new Date(s.length === 10 ? s + 'T00:00:00' : /(?:Z|[+-]\d\d:\d\d)$/.test(s) ? s : s + 'Z').toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''
 export const fmtSize = (b: number) => b < 1024 ? b + ' B' : b < 1048576 ? (b / 1024).toFixed(1) + ' KB' : b < 1073741824 ? (b / 1048576).toFixed(1) + ' MB' : (b / 1073741824).toFixed(2) + ' GB'
