@@ -22,6 +22,6 @@ Frontend: `cd frontend && npm install && npm run dev` (proxies /api to localhost
 
 ## Clients, dues and SMS reminders
 - Open **Clients** from the app menu to add clients and track billed and received amounts.
-- Schedule one-time or repeating reminders. With the default configuration, a reminder becomes due and opens the phone messaging app with the SMS text ready; the user taps **Sent** after sending it.
+- Schedule one-time or repeating reminders. At the due time, choose SMS or WhatsApp to open the phone app with the message ready, then send it there. WhatsApp is manual; it does not send automatically.
 - Automatic SMS is optional and requires Twilio credentials in the hosting environment (`SMS_PROVIDER=twilio`, `TWILIO_SID`, `TWILIO_TOKEN`, `TWILIO_FROM`). It stays disabled by default.
 - Client records, entries and reminders are included in encrypted backups. On Render Free, scheduled reminders may run late while the service is asleep.

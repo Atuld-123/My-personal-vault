@@ -1,10 +1,11 @@
 import { useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { Phone, Pencil, Trash2, Clock, Send, MessageSquare, Check } from 'lucide-react'
+import { Phone, Pencil, Trash2, Clock, Send, MessageSquare, MessageCircle, Check } from 'lucide-react'
 import { api, fmtDate, fmtDT, money } from '../api'
 import { useLoad, useToast, Header, Fab, Sheet, Confirm, Field, Spinner, Empty, ErrorBox } from '../ui'
 
 const smsLink = (phone: string, msg: string) => `sms:${phone}?body=${encodeURIComponent(msg)}`
+const whatsappLink = (phone: string, msg: string) => `https://wa.me/${phone.replace(/\D/g, '')}?text=${encodeURIComponent(msg)}`
 const today = () => new Date().toISOString().slice(0, 10)
 const LABEL: Record<string, string> = { scheduled: 'Scheduled', due: 'Due - send now', sent: 'Sent', failed: 'Failed', done: 'Skipped (nothing pending)' }
 const COLOR: Record<string, string> = { scheduled: 'bg-sky-100 text-sky-700', due: 'bg-amber-100 text-amber-700', sent: 'bg-emerald-100 text-emerald-700', failed: 'bg-red-100 text-red-700', done: 'bg-slate-100 text-slate-600' }
@@ -24,9 +25,9 @@ export function Clients() {
   const d = list.data, items: any[] = d?.items || []
   const mark = async (id: number) => { try { await api(`/reminders/${id}/mark-sent`, { method: 'POST' }); due.reload(); list.reload() } catch (e: any) { toast(e.message, 'err') } }
   return <div><Header title="Clients" back /><div className="space-y-4 p-4">
-    {(due.data || []).length > 0 && <div className="card space-y-2 border-amber-300 bg-amber-50 p-3 dark:bg-amber-950"><p className="text-sm font-semibold text-amber-800 dark:text-amber-200">Reminders due - tap to send SMS</p>
+    {(due.data || []).length > 0 && <div className="card space-y-2 border-amber-300 bg-amber-50 p-3 dark:bg-amber-950"><p className="text-sm font-semibold text-amber-800 dark:text-amber-200">Reminders due - send by SMS or WhatsApp</p>
       {due.data.map((r: any) => <div key={r.id} className="flex items-center gap-2"><div className="min-w-0 flex-1"><p className="truncate font-medium">{r.client}</p><p className="text-xs text-slate-500">Pending {money(r.pending)}</p></div>
-        <a href={smsLink(r.phone, r.message)} className="btn-primary min-h-[40px]"><Send size={16} />SMS</a><button aria-label="Mark sent" className="btn-ghost min-h-[40px]" onClick={() => mark(r.id)}><Check size={16} />Sent</button></div>)}</div>}
+        <a href={smsLink(r.phone, r.message)} className="btn-primary min-h-[40px]"><Send size={16} />SMS</a><a href={whatsappLink(r.phone, r.message)} target="_blank" rel="noreferrer" className="btn-ghost min-h-[40px]"><MessageCircle size={16} />WhatsApp</a><button aria-label="Mark sent" className="btn-ghost min-h-[40px]" onClick={() => mark(r.id)}><Check size={16} />Sent</button></div>)}</div>}
     {d && <div className="grid grid-cols-3 gap-3 text-center">{[['Received', d.total_received, 'text-emerald-600'], ['Pending', d.total_pending, 'text-red-600'], ['Billed', d.total_billed, '']].map(([l, v, c]) => <div key={l as string} className="card p-3"><p className={`truncate text-base font-bold ${c}`}>{money(v as number)}</p><p className="text-xs text-slate-500">{l}</p></div>)}</div>}
     {list.loading ? <Spinner /> : list.error ? <ErrorBox text={list.error} retry={list.reload} /> : items.length === 0 ? <Empty text="No clients yet. Tap + to add one." /> :
       <div className="card divide-y divide-slate-100 dark:divide-slate-800">{items.map(c => <Link key={c.id} to={`/clients/${c.id}`} className="flex items-center gap-3 p-3 active:bg-slate-50 dark:active:bg-slate-800">
@@ -50,12 +51,12 @@ export function ClientDetail() {
       <a href={`tel:${c.phone}`} className="flex items-center gap-2 text-sm text-slate-500"><Phone size={16} />{c.phone}</a>
       <div className="grid grid-cols-3 gap-3 text-center">{[['Billed', c.billed, ''], ['Received', c.received, 'text-emerald-600'], ['Pending', c.pending, c.pending > 0 ? 'text-red-600' : 'text-emerald-600']].map(([l, v, k]) => <div key={l as string} className="card p-3"><p className={`truncate text-base font-bold ${k}`}>{money(v as number)}</p><p className="text-xs text-slate-500">{l}</p></div>)}</div>
       <div className="grid grid-cols-2 gap-3"><button className="btn-ghost" onClick={() => setEntry({ kind: 'billed', amount: '', entry_date: today(), note: '' })}>+ Amount due</button><button className="btn-primary" onClick={() => setEntry({ kind: 'received', amount: '', entry_date: today(), note: '' })}>+ Amount received</button></div>
-      <section><div className="mb-2 flex items-center justify-between"><h2 className="font-semibold">SMS reminders</h2><button className="text-sm text-navy-700 dark:text-blue-400" onClick={openRem}>+ Schedule</button></div>
+      <section><div className="mb-2 flex items-center justify-between"><h2 className="font-semibold">Payment reminders</h2><button className="text-sm text-navy-700 dark:text-blue-400" onClick={openRem}>+ Schedule</button></div>
         <div className="card divide-y divide-slate-100 dark:divide-slate-800">{c.reminders.length === 0 && <Empty text="No reminders scheduled." />}
           {c.reminders.map((r: any) => <div key={r.id} className="flex items-center gap-3 p-3"><Clock size={18} className="text-slate-400" /><div className="min-w-0 flex-1"><p className="text-sm font-medium">{fmtDT(r.send_at)}{r.repeat !== 'none' ? ` - ${r.repeat}` : ''}</p>
             {r.last_error && <p className="truncate text-xs text-red-500">{r.last_error}</p>}</div><span className={`rounded-full px-2 py-0.5 text-xs font-medium ${COLOR[r.status]}`}>{LABEL[r.status]}</span>
             <button aria-label="Delete reminder" className="grid h-9 w-9 place-items-center text-red-500" onClick={() => run(() => api(`/reminders/${r.id}`, { method: 'DELETE' }))}><Trash2 size={16} /></button></div>)}</div>
-        <button className="btn-ghost mt-3 w-full" disabled={busy || c.pending <= 0} onClick={sendNow}><MessageSquare size={18} />Send pending SMS now</button>
+        <div className="mt-3 grid grid-cols-2 gap-2"><button className="btn-ghost w-full" disabled={busy || c.pending <= 0} onClick={sendNow}><MessageSquare size={18} />Send SMS</button><a aria-disabled={c.pending <= 0} className={`btn-ghost w-full ${c.pending <= 0 ? 'pointer-events-none opacity-50' : ''}`} href={c.pending > 0 ? whatsappLink(c.phone, c.default_message) : undefined} target="_blank" rel="noreferrer"><MessageCircle size={18} />WhatsApp</a></div>
         <p className="mt-2 text-xs text-slate-400">Message: {c.default_message}</p></section>
       <section><h2 className="mb-2 font-semibold">History</h2><div className="card divide-y divide-slate-100 dark:divide-slate-800">{c.entries.length === 0 && <Empty text="No entries yet." />}
         {c.entries.map((e: any) => <div key={e.id} className="flex items-center gap-3 p-3"><div className="min-w-0 flex-1"><p className="text-sm font-medium">{e.kind === 'billed' ? 'Amount due' : 'Received'}</p><p className="truncate text-xs text-slate-500">{fmtDate(e.entry_date)}{e.note ? ` - ${e.note}` : ''}</p></div>
