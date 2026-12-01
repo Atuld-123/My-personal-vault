@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, FormEvent } from 'react'
 import { NavLink, Outlet, Route, Routes, useLocation, Navigate } from 'react-router-dom'
-import { Home as HomeIcon, FileText, Wallet, BarChart3, User as UserIcon, PanelLeftClose, PanelLeftOpen, Upload, ShieldCheck, Fingerprint } from 'lucide-react'
+import { Home as HomeIcon, FileText, Wallet, BarChart3, User as UserIcon, PanelLeftClose, PanelLeftOpen, Upload, ShieldCheck, Fingerprint, Eye, EyeOff } from 'lucide-react'
 import { useAuth } from './auth'
 import { api, setToken } from './api'
 import { useToast } from './ui'
@@ -20,19 +20,36 @@ const NAV = [{ to: '/', label: 'Home', Icon: HomeIcon }, { to: '/documents', lab
 function AuthScreen() {
   const { login, register } = useAuth(); const toast = useToast()
   const [mode, setMode] = useState<'in' | 'up'>('in'), [name, setName] = useState(''), [email, setEmail] = useState(''), [pw, setPw] = useState(''), [busy, setBusy] = useState(false)
+  const [forgot, setForgot] = useState(false), [resetSecret, setResetSecret] = useState(''), [showPassword, setShowPassword] = useState(false)
   const submit = async (e: FormEvent) => { e.preventDefault(); setBusy(true)
     try { mode === 'in' ? await login(email, pw) : await register(name, email, pw) } catch (x: any) { toast(x.message, 'err') } finally { setBusy(false) } }
+  const resetPassword = async (e: FormEvent) => { e.preventDefault(); setBusy(true)
+    try {
+      await api('/auth/reset-password', { json: { email, reset_secret: resetSecret, new_password: pw } })
+      toast('Password reset. You can now sign in.', 'ok'); setForgot(false); setPw(''); setResetSecret('')
+    } catch (x: any) { toast(x.message, 'err') } finally { setBusy(false) } }
   return <div className="flex min-h-full flex-col justify-center bg-gradient-to-br from-navy to-navy-700 p-6 pt-[calc(1.5rem+env(safe-area-inset-top))]">
     <div className="mx-auto w-full max-w-sm">
       <div className="mb-8 text-center text-white"><img src="/icon-192.png" alt="" className="mx-auto mb-4 h-20 w-20 rounded-2xl shadow-xl" /><h1 className="text-2xl font-bold">My Personal Vault</h1>
         <p className="text-sm text-white/70">Your private documents and payments</p></div>
-      <form onSubmit={submit} className="card space-y-3 p-5">
+      {forgot ? <form onSubmit={resetPassword} className="card space-y-3 p-5">
+        <h2 className="text-center font-semibold">Reset your password</h2>
+        <input className="input" type="email" placeholder="Email" value={email} onChange={e => setEmail(e.target.value)} required autoComplete="username" />
+        <div className="relative"><input className="input pr-12" type={showPassword ? 'text' : 'password'} placeholder="New password (min 10 characters)" value={pw} onChange={e => setPw(e.target.value)} required minLength={10} autoComplete="new-password" />
+          <button type="button" aria-label={showPassword ? 'Hide password' : 'Show password'} onClick={() => setShowPassword(!showPassword)} className="absolute inset-y-0 right-2 grid w-10 place-items-center text-slate-500">{showPassword ? <EyeOff size={19} /> : <Eye size={19} />}</button></div>
+        <input className="input" type="password" placeholder="Recovery secret" value={resetSecret} onChange={e => setResetSecret(e.target.value)} required autoComplete="off" />
+        <p className="text-xs text-slate-500">Password reset uses the recovery secret configured by the vault owner in the hosting settings. No reset email is sent.</p>
+        <button className="btn-primary w-full" disabled={busy}>{busy ? 'Please wait...' : 'Reset password'}</button>
+        <button type="button" className="w-full text-sm text-slate-500" onClick={() => { setForgot(false); setPw(''); setResetSecret('') }}>Back to sign in</button>
+      </form> : <form onSubmit={submit} className="card space-y-3 p-5">
         {mode === 'up' && <input className="input" placeholder="Your name" value={name} onChange={e => setName(e.target.value)} required autoComplete="name" />}
         <input className="input" type="email" placeholder="Email" value={email} onChange={e => setEmail(e.target.value)} required autoComplete="username" />
-        <input className="input" type="password" placeholder={mode === 'up' ? 'Password (min 10 characters)' : 'Password'} value={pw} onChange={e => setPw(e.target.value)} required minLength={mode === 'up' ? 10 : 1} autoComplete={mode === 'in' ? 'current-password' : 'new-password'} />
+        <div className="relative"><input className="input pr-12" type={showPassword ? 'text' : 'password'} placeholder={mode === 'up' ? 'Password (min 10 characters)' : 'Password'} value={pw} onChange={e => setPw(e.target.value)} required minLength={mode === 'up' ? 10 : 1} autoComplete={mode === 'in' ? 'current-password' : 'new-password'} />
+          <button type="button" aria-label={showPassword ? 'Hide password' : 'Show password'} onClick={() => setShowPassword(!showPassword)} className="absolute inset-y-0 right-2 grid w-10 place-items-center text-slate-500">{showPassword ? <EyeOff size={19} /> : <Eye size={19} />}</button></div>
         <button className="btn-primary w-full" disabled={busy}>{busy ? 'Please wait...' : mode === 'in' ? 'Sign in' : 'Create account'}</button>
+        {mode === 'in' && <button type="button" className="w-full text-sm text-slate-500 underline" onClick={() => { setForgot(true); setPw('') }}>Forgot password?</button>}
         <button type="button" className="w-full text-sm text-slate-500" onClick={() => setMode(mode === 'in' ? 'up' : 'in')}>{mode === 'in' ? 'First time? Create the owner account' : 'Have an account? Sign in'}</button>
-      </form></div></div>
+      </form>}</div></div>
 }
 
 function LockScreen() {
