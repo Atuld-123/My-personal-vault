@@ -28,7 +28,10 @@ def message_for(client, owner, billed, received, template=""):
     if template.strip():
         return (template.replace("{name}", client.name).replace("{pending}", f"{pending:,.2f}")
                 .replace("{received}", f"{received:,.2f}").replace("{billed}", f"{billed:,.2f}"))
-    return f"Namaste {client.name}, aapka {settings.currency_label} {pending:,.2f} baaki hai. Kripya jald bhugtan karein. Dhanyavaad. - {owner}"
+    return (f"Hello {client.name},\n\n"
+            f"This is a friendly reminder that your outstanding balance is {settings.currency_label} {pending:,.2f}. "
+            "Please arrange payment at your earliest convenience.\n\n"
+            f"Regards,\n{owner}")
 
 def send_sms(to: str, body: str):
     if settings.sms_provider != "twilio" or not (settings.twilio_sid and settings.twilio_token and settings.twilio_from):
