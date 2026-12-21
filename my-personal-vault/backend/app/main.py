@@ -1,4 +1,4 @@
-import hashlib, io, mimetypes, os, uuid, jwt
+import csv, hashlib, io, mimetypes, os, uuid, jwt
 from datetime import datetime, date, timedelta, timezone
 from decimal import Decimal
 from typing import Optional, List
@@ -612,6 +612,69 @@ def client_get(id: int, u: User = Depends(current_user), db: Session = Depends(g
     rems = [{"id": x.id, "send_at": x.send_at, "repeat": x.repeat, "message": x.message, "status": x.status, "last_sent_at": x.last_sent_at, "last_error": x.last_error}
             for x in db.query(Reminder).filter_by(client_id=id).order_by(Reminder.send_at.desc())]
     return {**_crow(c, b, r), "entries": ents, "reminders": rems, "default_message": sms.message_for(c, u.name, b, r)}
+
+# ---------- public website service requests / private admin inbox ----------
+@app.post("/api/public/service-requests")
+@limiter.limit("5/hour")
+async def create_service_request(request: Request, name: str = Form(...), phone: str = Form(...),
+        email: str = Form(...), service: str = Form(...), permanent_address: str = Form(...),
+        business_address: str = Form(...), files: List[UploadFile] = File(...), db: Session = Depends(get_db)):
+    vals = [name.strip(), phone.strip(), email.strip(), service.strip(), permanent_address.strip(), business_address.strip()]
+    if any(not x for x in vals) or len(vals[0]) > 120 or len(vals[1]) > 20 or len(vals[2]) > 255 or len(vals[3]) > 160:
+        raise HTTPException(422, "Please provide valid contact details and service information")
+    if len(files) > 10: raise HTTPException(413, "Attach up to 10 files per request")
+    owner = db.query(User).order_by(User.id).first()
+    if not owner: raise HTTPException(503, "The office upload service is not ready yet")
+    saved = []
+    try:
+        for f in files:
+            if not f.filename: continue
+            info = await save_upload(f, owner.id)
+            saved.append(info)
+        if not saved: raise HTTPException(422, "Attach at least one supported document")
+        sr = ServiceRequest(user_id=owner.id, name=vals[0], phone=vals[1], email=vals[2], service=vals[3],
+                            permanent_address=vals[4], business_address=vals[5])
+        db.add(sr); db.flush()
+        for info in saved:
+            db.add(ServiceRequestDocument(user_id=owner.id, request_id=sr.id, original_filename=info["original_filename"],
+                stored_name=info["stored_name"], mime=info["mime"], size=info["size"]))
+        db.commit()
+        return {"ok": True, "id": sr.id, "name": sr.name, "message": "Your request and documents were received."}
+    except Exception:
+        db.rollback()
+        for info in saved: rm_file(owner.id, info["stored_name"])
+        raise
+
+def service_request_out(sr, db):
+    docs = db.query(ServiceRequestDocument).filter_by(request_id=sr.id, user_id=sr.user_id).order_by(ServiceRequestDocument.id).all()
+    return {"id": sr.id, "name": sr.name, "phone": sr.phone, "email": sr.email, "service": sr.service,
+            "permanent_address": sr.permanent_address, "business_address": sr.business_address, "status": sr.status,
+            "created_at": sr.created_at, "documents": [{"id": d.id, "filename": d.original_filename, "size": d.size} for d in docs]}
+
+@app.get("/api/service-requests")
+def service_requests(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    rows = db.query(ServiceRequest).filter_by(user_id=u.id).order_by(ServiceRequest.created_at.desc(), ServiceRequest.id.desc()).all()
+    return {"items": [service_request_out(sr, db) for sr in rows]}
+
+@app.get("/api/service-requests/export.csv")
+def service_requests_csv(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    buf = io.StringIO(newline=""); w = csv.writer(buf)
+    def cell(value):
+        value = "" if value is None else str(value)
+        return "'" + value if value.startswith(("=", "+", "-", "@", "\t", "\r")) else value
+    w.writerow(["Request ID", "Submitted at UTC", "Client name", "Contact number", "Email", "Service", "Permanent address", "Business address", "Status", "Documents"])
+    for sr in db.query(ServiceRequest).filter_by(user_id=u.id).order_by(ServiceRequest.created_at.desc(), ServiceRequest.id.desc()):
+        docs = db.query(ServiceRequestDocument.original_filename).filter_by(request_id=sr.id, user_id=u.id).all()
+        w.writerow([cell(sr.id), cell(sr.created_at.isoformat() if sr.created_at else ""), cell(sr.name), cell(sr.phone), cell(sr.email), cell(sr.service),
+                    cell(sr.permanent_address), cell(sr.business_address), cell(sr.status), cell("; ".join(x[0] for x in docs))])
+    return StreamingResponse(iter(["\ufeff" + buf.getvalue()]), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=service-requests.csv"})
+
+@app.get("/api/service-requests/{request_id}/documents/{document_id}")
+def service_request_document(request_id: int, document_id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    doc = db.query(ServiceRequestDocument).filter_by(id=document_id, request_id=request_id, user_id=u.id).first()
+    if not doc: raise HTTPException(404, "Document not found")
+    return send_file(u.id, doc, False)
 
 @app.post("/api/clients/{id}/entries")
 def entry_add(id: int, b: EntryIn, u: User = Depends(current_user), db: Session = Depends(get_db)):

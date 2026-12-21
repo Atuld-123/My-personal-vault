@@ -127,6 +127,28 @@ class Client(Base):
     notes = Column(Text, default="")
     created_at = Column(DateTime, **_now)
 
+class ServiceRequest(Base):
+    __tablename__ = "service_requests"
+    id = Column(Integer, primary_key=True); user_id = UID()
+    name = Column(String(120), nullable=False)
+    phone = Column(String(20), nullable=False)
+    email = Column(String(255), nullable=False)
+    service = Column(String(160), nullable=False)
+    permanent_address = Column(Text, nullable=False)
+    business_address = Column(Text, nullable=False)
+    status = Column(String(20), nullable=False, default="new")
+    created_at = Column(DateTime, **_now)
+    __table_args__ = (Index("ix_service_request_user_created", "user_id", "created_at"),)
+
+class ServiceRequestDocument(Base):
+    __tablename__ = "service_request_documents"
+    id = Column(Integer, primary_key=True); user_id = UID()
+    request_id = Column(Integer, ForeignKey("service_requests.id", ondelete="CASCADE"), nullable=False, index=True)
+    original_filename = Column(String(255), nullable=False)
+    stored_name = Column(String(80), nullable=False)
+    mime = Column(String(120)); size = Column(BigInteger, nullable=False)
+    created_at = Column(DateTime, **_now)
+
 class ClientEntry(Base):  # kind: billed (amount due from client) | received (amount paid by client)
     __tablename__ = "client_entries"
     id = Column(Integer, primary_key=True); user_id = UID()

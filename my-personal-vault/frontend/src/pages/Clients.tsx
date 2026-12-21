@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { Phone, Pencil, Trash2, Clock, Send, MessageSquare, MessageCircle, Check } from 'lucide-react'
-import { api, fmtDate, fmtDT, money } from '../api'
+import { api, fmtDate, fmtDT, fmtSize, money, saveBlob } from '../api'
 import { useLoad, useToast, Header, Fab, Sheet, Confirm, Field, Spinner, Empty, ErrorBox } from '../ui'
 
 const smsLink = (phone: string, msg: string) => `sms:${phone}?body=${encodeURIComponent(msg)}`
@@ -21,10 +21,13 @@ function ClientForm({ open, onClose, init, onSaved }: { open: boolean; onClose: 
 }
 
 export function Clients() {
-  const toast = useToast(); const list = useLoad(() => api('/clients'), []), due = useLoad(() => api('/reminders/due'), []); const [add, setAdd] = useState(false)
+  const toast = useToast(); const list = useLoad(() => api('/clients'), []), due = useLoad(() => api('/reminders/due'), []), requests = useLoad(() => api('/service-requests'), []); const [add, setAdd] = useState(false)
   const d = list.data, items: any[] = d?.items || []
   const mark = async (id: number) => { try { await api(`/reminders/${id}/mark-sent`, { method: 'POST' }); due.reload(); list.reload() } catch (e: any) { toast(e.message, 'err') } }
   return <div><Header title="Clients" back /><div className="space-y-4 p-4">
+    <section className="card space-y-3 p-3"><div className="flex items-center justify-between gap-2"><div><h2 className="font-semibold">Website service requests</h2><p className="text-xs text-slate-500">Client details and uploaded documents</p></div><button className="btn-ghost min-h-[40px]" onClick={() => saveBlob('/service-requests/export.csv', 'service-requests.csv').catch(e => toast(e.message, 'err'))}>Download CSV</button></div>
+      {requests.loading ? <Spinner /> : requests.error ? <ErrorBox text={requests.error} retry={requests.reload} /> : (requests.data?.items || []).length === 0 ? <Empty text="No website requests received yet." /> : <div className="space-y-3">{requests.data.items.map((r: any) => <details key={r.id} className="rounded-xl border border-slate-200 p-3 dark:border-slate-700"><summary className="cursor-pointer"><span className="font-medium">{r.name}</span><span className="ml-2 text-xs text-slate-500">{r.service} · {fmtDT(r.created_at)}</span></summary><div className="mt-3 space-y-1 text-sm"><p>{r.phone} · {r.email}</p><p><b>Permanent address:</b> {r.permanent_address}</p><p><b>Business address:</b> {r.business_address}</p><p className="font-medium">Uploaded documents</p>{r.documents.map((d: any) => <button key={d.id} className="block max-w-full truncate text-left text-navy-700 underline dark:text-blue-400" onClick={() => saveBlob(`/service-requests/${r.id}/documents/${d.id}`, d.filename).catch(e => toast(e.message, 'err'))}>{d.filename} ({fmtSize(d.size)})</button>)}</div></details>)}</div>}
+    </section>
     {(due.data || []).length > 0 && <div className="card space-y-2 border-amber-300 bg-amber-50 p-3 dark:bg-amber-950"><p className="text-sm font-semibold text-amber-800 dark:text-amber-200">Reminders due - send by SMS or WhatsApp</p>
       {due.data.map((r: any) => <div key={r.id} className="flex items-center gap-2"><div className="min-w-0 flex-1"><p className="truncate font-medium">{r.client}</p><p className="text-xs text-slate-500">Pending {money(r.pending)}</p></div>
         <a href={smsLink(r.phone, r.message)} className="btn-primary min-h-[40px]"><Send size={16} />SMS</a><a href={whatsappLink(r.phone, r.message)} target="_blank" rel="noreferrer" className="btn-ghost min-h-[40px]"><MessageCircle size={16} />WhatsApp</a><button aria-label="Mark sent" className="btn-ghost min-h-[40px]" onClick={() => mark(r.id)}><Check size={16} />Sent</button></div>)}</div>}
