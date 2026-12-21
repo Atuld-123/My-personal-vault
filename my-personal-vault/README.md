@@ -29,4 +29,4 @@ Frontend: `cd frontend && npm install && npm run dev` (proxies /api to localhost
 ## Website service requests
 - The Adv. Chandan Dubey website posts client requests and document uploads to `/api/public/service-requests` on this vault. Requests are stored under the vault owner's account; files are only downloadable after admin sign-in.
 - In the vault, open **Clients → Website service requests** to review requests and download individual files, or use **Download CSV** for the request register.
-- Add the website origin to `CORS_ORIGINS` in the hosting environment (for GitHub Pages this is normally `https://atuld-123.github.io`; include any custom domain too), then redeploy the vault backend. Public uploads are rate limited and accept up to 10 supported files per request, subject to the configured per-file size limit.
+- Add the website origin to `CORS_ORIGINS` in the hosting environment (`https://atuld-123.github.io` and `https://adv-app-2bwy.onrender.com` are included in the Render blueprint). Public uploads are rate limited and accept up to 10 supported files per request, subject to the configured per-file size limit.

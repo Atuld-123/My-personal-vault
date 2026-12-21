@@ -20,6 +20,8 @@ services:
         sync: false
       - key: MAX_UPLOAD_MB
         value: "25"
+      - key: CORS_ORIGINS
+        value: "http://localhost:5173,https://atuld-123.github.io,https://adv-app-2bwy.onrender.com"
 
 databases:
   - name: my-personal-vault-db

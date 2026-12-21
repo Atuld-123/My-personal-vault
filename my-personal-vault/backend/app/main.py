@@ -618,11 +618,14 @@ def client_get(id: int, u: User = Depends(current_user), db: Session = Depends(g
 @limiter.limit("5/hour")
 async def create_service_request(request: Request, name: str = Form(...), phone: str = Form(...),
         email: str = Form(...), service: str = Form(...), permanent_address: str = Form(...),
-        business_address: str = Form(...), files: List[UploadFile] = File(...), db: Session = Depends(get_db)):
+        business_address: str = Form(...), requirements: List[str] = Form(...),
+        files: List[UploadFile] = File(...), db: Session = Depends(get_db)):
     vals = [name.strip(), phone.strip(), email.strip(), service.strip(), permanent_address.strip(), business_address.strip()]
     if any(not x for x in vals) or len(vals[0]) > 120 or len(vals[1]) > 20 or len(vals[2]) > 255 or len(vals[3]) > 160:
         raise HTTPException(422, "Please provide valid contact details and service information")
     if len(files) > 10: raise HTTPException(413, "Attach up to 10 files per request")
+    if len(requirements) != len(files) or any(not x.strip() for x in requirements):
+        raise HTTPException(422, "Attach one file for each required document")
     owner = db.query(User).order_by(User.id).first()
     if not owner: raise HTTPException(503, "The office upload service is not ready yet")
     saved = []
@@ -632,10 +635,12 @@ async def create_service_request(request: Request, name: str = Form(...), phone:
             info = await save_upload(f, owner.id)
             saved.append(info)
         if not saved: raise HTTPException(422, "Attach at least one supported document")
+        if len(saved) != len(requirements): raise HTTPException(422, "Attach one file for each required document")
         sr = ServiceRequest(user_id=owner.id, name=vals[0], phone=vals[1], email=vals[2], service=vals[3],
                             permanent_address=vals[4], business_address=vals[5])
         db.add(sr); db.flush()
-        for info in saved:
+        for requirement, info in zip(requirements, saved):
+            info["original_filename"] = (requirement.strip()[:100] + " - " + info["original_filename"])[:255]
             db.add(ServiceRequestDocument(user_id=owner.id, request_id=sr.id, original_filename=info["original_filename"],
                 stored_name=info["stored_name"], mime=info["mime"], size=info["size"]))
         db.commit()

@@ -10,7 +10,7 @@ class Settings(BaseSettings):
     access_minutes: int = 30
     max_upload_mb: int = 25
     allow_registration: bool = False
-    cors_origins: str = "http://localhost:5173,https://atuld-123.github.io"
+    cors_origins: str = "http://localhost:5173,https://atuld-123.github.io,https://adv-app-2bwy.onrender.com"
     sms_provider: str = ""  # "twilio" to send SMS automatically; empty = manual one-tap SMS
     twilio_sid: str = ""
     twilio_token: str = ""
