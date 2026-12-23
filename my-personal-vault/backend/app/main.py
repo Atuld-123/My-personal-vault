@@ -1209,7 +1209,26 @@ def assistant_chat(request: Request, b: AssistantIn, u: User = Depends(current_u
             input_items=[]
         answer=(response.output_text or "I couldn't prepare a response. Please try again.")[:8000]
     except RuntimeError as e: raise HTTPException(503,str(e))
-    except Exception: raise HTTPException(502,"AI assistant is unavailable right now. Please retry.")
+    except Exception as e:
+        # Expose only a sanitized provider diagnostic. SDK exceptions can include
+        # request data or headers, so never return their full text to the client.
+        from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError, AuthenticationError
+        if isinstance(e, AuthenticationError):
+            raise HTTPException(502, "OpenAI rejected the API key. Check OPENAI_API_KEY in Render and redeploy.")
+        if isinstance(e, RateLimitError):
+            raise HTTPException(503, "OpenAI API quota or rate limit reached. Check API billing and usage limits.")
+        if isinstance(e, APITimeoutError):
+            raise HTTPException(504, "OpenAI took too long to respond. Please retry.")
+        if isinstance(e, APIConnectionError):
+            raise HTTPException(502, "Vault could not connect to OpenAI. Please retry shortly.")
+        if isinstance(e, APIStatusError):
+            code = getattr(e, "status_code", 0)
+            if code == 403: message = "OpenAI denied this request. Check project permissions and model access."
+            elif code == 404: message = "The configured OpenAI model was not found for this project."
+            else: message = f"OpenAI returned an error (HTTP {code}). Check the Render service logs."
+            raise HTTPException(502, message)
+        print(f"AI assistant internal error: {type(e).__name__}")
+        raise HTTPException(502, "AI assistant failed inside Vault. Check the Render service logs.")
     db.add(AssistantMessage(user_id=u.id,role="assistant",content=answer)); db.commit()
     return {"message":answer,"actions":actions}
 
