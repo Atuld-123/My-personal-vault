@@ -17,5 +17,7 @@ class Settings(BaseSettings):
     twilio_from: str = ""
     default_country_code: str = "+91"
     currency_label: str = "Rs"
+    openai_api_key: str = ""
+    openai_model: str = "gpt-6.3-astra"
 
 settings = Settings()

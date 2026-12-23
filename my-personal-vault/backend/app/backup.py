@@ -7,10 +7,12 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from sqlalchemy import text
 from .config import settings
 from .db import (Folder, Tag, Document, DocTag, Favorite, Payment, PaymentReceipt, AppSetting, Client, ClientEntry, Reminder,
-                 ServiceRequest, ServiceRequestDocument)
+                 ServiceRequest, ServiceRequestDocument, ClientProfile, ClientDocument, DocumentReview, Invoice,
+                 DynamicForm, FormSubmission, FormSubmissionDocument, AssistantMessage, AIAudit)
 
 MODELS = [Folder, Tag, Document, DocTag, Favorite, Payment, PaymentReceipt, AppSetting, Client, ClientEntry, Reminder,
-          ServiceRequest, ServiceRequestDocument]
+          ServiceRequest, ServiceRequestDocument, ClientProfile, ClientDocument, DocumentReview, Invoice,
+          DynamicForm, FormSubmission, FormSubmissionDocument, AssistantMessage, AIAudit]
 MAGIC = b"VAULTBK1"
 
 def user_dir(uid):
@@ -39,7 +41,7 @@ def build(db, uid, passphrase=None):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("data.json", json.dumps({"version": 1, "created": datetime.utcnow().isoformat(), "tables": tables}))
-        for t in ("documents", "payment_receipts", "service_request_documents"):
+        for t in ("documents", "payment_receipts", "service_request_documents", "form_submission_documents"):
             for row in tables[t]:
                 p = os.path.join(user_dir(uid), row["stored_name"])
                 if os.path.exists(p): z.write(p, "files/" + row["stored_name"])

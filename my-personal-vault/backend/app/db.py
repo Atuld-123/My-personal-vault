@@ -149,6 +149,108 @@ class ServiceRequestDocument(Base):
     mime = Column(String(120)); size = Column(BigInteger, nullable=False)
     created_at = Column(DateTime, **_now)
 
+class ClientProfile(Base):
+    __tablename__ = "client_profiles"
+    id = Column(Integer, primary_key=True); user_id = UID()
+    client_id = Column(Integer, ForeignKey("clients.id", ondelete="CASCADE"), nullable=False, index=True)
+    client_code = Column(String(24), nullable=False)
+    business_name = Column(String(180), default="")
+    email = Column(String(255), default="")
+    pan = Column(String(20), default="")
+    gstin = Column(String(20), default="")
+    address = Column(Text, default="")
+    business_address = Column(Text, default="")
+    created_at = Column(DateTime, **_now)
+    __table_args__ = (UniqueConstraint("user_id", "client_id"), UniqueConstraint("user_id", "client_code"))
+
+class ClientDocument(Base):
+    __tablename__ = "client_documents"
+    id = Column(Integer, primary_key=True); user_id = UID()
+    client_id = Column(Integer, ForeignKey("clients.id", ondelete="CASCADE"), nullable=False, index=True)
+    document_id = Column(Integer, ForeignKey("documents.id", ondelete="CASCADE"), index=True)
+    request_document_id = Column(Integer, ForeignKey("service_request_documents.id", ondelete="CASCADE"), index=True)
+    document_type = Column(String(80), default="Other")
+    created_at = Column(DateTime, **_now)
+
+class DocumentReview(Base):
+    __tablename__ = "document_reviews"
+    id = Column(Integer, primary_key=True); user_id = UID()
+    document_id = Column(Integer, ForeignKey("documents.id", ondelete="CASCADE"), index=True)
+    request_document_id = Column(Integer, ForeignKey("service_request_documents.id", ondelete="CASCADE"), index=True)
+    client_id = Column(Integer, ForeignKey("clients.id", ondelete="SET NULL"), index=True)
+    document_type = Column(String(80), default="Other")
+    extracted_json = Column(Text, nullable=False, default="{}")
+    confidence = Column(String(20), default="low")
+    status = Column(String(20), nullable=False, default="pending")
+    created_at = Column(DateTime, **_now)
+
+class Invoice(Base):
+    __tablename__ = "invoices"
+    id = Column(Integer, primary_key=True); user_id = UID()
+    client_id = Column(Integer, ForeignKey("clients.id", ondelete="CASCADE"), nullable=False, index=True)
+    invoice_number = Column(String(40), nullable=False)
+    invoice_date = Column(Date, nullable=False)
+    service_name = Column(String(180), nullable=False)
+    description = Column(Text, nullable=False, default="")
+    amount = Column(Numeric(12, 2), nullable=False)
+    discount = Column(Numeric(12, 2), nullable=False, default=0)
+    tax_mode = Column(String(20), nullable=False, default="none")
+    tax_rate = Column(Numeric(5, 2), nullable=False, default=0)
+    cgst = Column(Numeric(12, 2), nullable=False, default=0)
+    sgst = Column(Numeric(12, 2), nullable=False, default=0)
+    igst = Column(Numeric(12, 2), nullable=False, default=0)
+    total = Column(Numeric(12, 2), nullable=False)
+    paid_amount = Column(Numeric(12, 2), nullable=False, default=0)
+    payment_status = Column(String(20), nullable=False, default="Unpaid")
+    approval_status = Column(String(20), nullable=False, default="pending")
+    created_at = Column(DateTime, **_now)
+    approved_at = Column(DateTime)
+    __table_args__ = (UniqueConstraint("user_id", "invoice_number"), Index("ix_invoice_user_date", "user_id", "invoice_date"))
+
+class DynamicForm(Base):
+    __tablename__ = "dynamic_forms"
+    id = Column(Integer, primary_key=True); user_id = UID()
+    public_id = Column(String(32), nullable=False, unique=True)
+    title = Column(String(160), nullable=False)
+    description = Column(Text, default="")
+    fields_json = Column(Text, nullable=False, default="[]")
+    active = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, **_now)
+
+class FormSubmission(Base):
+    __tablename__ = "form_submissions"
+    id = Column(Integer, primary_key=True); user_id = UID()
+    form_id = Column(Integer, ForeignKey("dynamic_forms.id", ondelete="CASCADE"), nullable=False, index=True)
+    client_id = Column(Integer, ForeignKey("clients.id", ondelete="SET NULL"), index=True)
+    submitted_name = Column(String(120), default="")
+    submitted_phone = Column(String(20), default="")
+    payload_json = Column(Text, nullable=False, default="{}")
+    created_at = Column(DateTime, **_now)
+
+class FormSubmissionDocument(Base):
+    __tablename__ = "form_submission_documents"
+    id = Column(Integer, primary_key=True); user_id = UID()
+    submission_id = Column(Integer, ForeignKey("form_submissions.id", ondelete="CASCADE"), nullable=False, index=True)
+    original_filename = Column(String(255), nullable=False)
+    stored_name = Column(String(80), nullable=False)
+    mime = Column(String(120)); size = Column(BigInteger, nullable=False)
+    created_at = Column(DateTime, **_now)
+
+class AssistantMessage(Base):
+    __tablename__ = "assistant_messages"
+    id = Column(Integer, primary_key=True); user_id = UID()
+    role = Column(String(10), nullable=False)
+    content = Column(Text, nullable=False)
+    created_at = Column(DateTime, **_now)
+
+class AIAudit(Base):
+    __tablename__ = "ai_audit"
+    id = Column(Integer, primary_key=True); user_id = UID()
+    command = Column(Text, nullable=False)
+    action = Column(String(80), default="chat")
+    detail = Column(Text, default="")
+    created_at = Column(DateTime, **_now)
+
 class ClientEntry(Base):  # kind: billed (amount due from client) | received (amount paid by client)
     __tablename__ = "client_entries"
     id = Column(Integer, primary_key=True); user_id = UID()

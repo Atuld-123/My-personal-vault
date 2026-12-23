@@ -1,4 +1,4 @@
-import csv, hashlib, io, mimetypes, os, uuid, jwt
+import csv, hashlib, io, mimetypes, os, re, uuid, jwt
 from datetime import datetime, date, timedelta, timezone
 from decimal import Decimal
 from typing import Optional, List
@@ -16,7 +16,7 @@ from slowapi.util import get_remote_address
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 import threading
-from . import backup as bk, sms
+from . import backup as bk, sms, ai_service as ai
 from .config import settings
 from .db import *
 
@@ -724,6 +724,494 @@ def send_now(request: Request, id: int, u: User = Depends(current_user), db: Ses
     try: sms.send_sms(c.phone, msg); return {"sent": True}
     except sms.NotConfigured: return {"sent": False, "phone": c.phone, "message": msg}
     except Exception as e: raise HTTPException(502, str(e))
+
+# ---------- reviewed client profiles and AI document extraction ----------
+class ClientProfileIn(BaseModel):
+    client_id: int
+    business_name: str = ""; email: str = ""; pan: str = ""; gstin: str = ""
+    address: str = ""; business_address: str = ""
+
+class ReviewApproveIn(BaseModel):
+    client_id: Optional[int] = None
+    corrections: dict = Field(default_factory=dict)
+
+def client_profile_out(db, uid, c):
+    p = db.query(ClientProfile).filter_by(user_id=uid, client_id=c.id).first()
+    return {"id": c.id, "client_code": p.client_code if p else f"CD-{c.id:06d}", "name": c.name, "phone": c.phone,
+        "notes": c.notes, "business_name": p.business_name if p else "", "email": p.email if p else "",
+        "pan": p.pan if p else "", "gstin": p.gstin if p else "", "address": p.address if p else "",
+        "business_address": p.business_address if p else ""}
+
+@app.get("/api/client-profiles")
+def client_profiles(q: str = "", u: User = Depends(current_user), db: Session = Depends(get_db)):
+    qs = db.query(Client).filter_by(user_id=u.id)
+    if q:
+        like = f"%{q}%"
+        profile_ids = db.query(ClientProfile.client_id).filter(ClientProfile.user_id == u.id,
+            or_(ClientProfile.pan.ilike(like), ClientProfile.gstin.ilike(like), ClientProfile.business_name.ilike(like), ClientProfile.email.ilike(like)))
+        qs = qs.filter(or_(Client.name.ilike(like), Client.phone.ilike(like), Client.id.in_(profile_ids)))
+    rows = qs.order_by(Client.name).limit(500).all()
+    return {"items": [client_profile_out(db, u.id, c) for c in rows]}
+
+@app.put("/api/client-profiles/{client_id}")
+def client_profile_save(client_id: int, b: ClientProfileIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    c = owned(db, Client, u.id, client_id)
+    p = db.query(ClientProfile).filter_by(user_id=u.id, client_id=client_id).first()
+    if not p: p = ClientProfile(user_id=u.id, client_id=client_id, client_code=f"CD-{client_id:06d}"); db.add(p)
+    for key in ("business_name", "email", "pan", "gstin", "address", "business_address"): setattr(p, key, getattr(b, key).strip())
+    p.pan = p.pan.upper(); p.gstin = p.gstin.upper(); db.commit()
+    return client_profile_out(db, u.id, c)
+
+def doc_review_out(r):
+    try: data = json.loads(r.extracted_json or "{}")
+    except Exception: data = {}
+    return {"id": r.id, "document_id": r.document_id, "request_document_id": r.request_document_id,
+        "client_id": r.client_id, "document_type": r.document_type, "data": data,
+        "confidence": r.confidence, "status": r.status, "created_at": r.created_at}
+
+def run_doc_extract(uid, document_id=None, request_document_id=None):
+    if bool(document_id) == bool(request_document_id): raise HTTPException(422, "Choose one document")
+    db = SessionLocal()
+    try:
+        source = (db.query(Document).filter_by(id=document_id, user_id=uid).first() if document_id else
+                  db.query(ServiceRequestDocument).filter_by(id=request_document_id, user_id=uid).first())
+        if not source: raise HTTPException(404, "Document not found")
+        path = os.path.join(bk.user_dir(uid), source.stored_name)
+        with open(path, "rb") as f: raw = f.read()
+        try: result = ai.extract_document(source.original_filename, source.mime or "application/octet-stream", raw)
+        except RuntimeError as e: raise HTTPException(503, str(e))
+        except Exception: raise HTTPException(502, "AI document reading failed. Check API configuration and try again.")
+        r = DocumentReview(user_id=uid, document_id=document_id, request_document_id=request_document_id,
+            document_type=result.document_type, extracted_json=result.model_dump_json(), confidence=str(round(result.confidence, 2)), status="pending")
+        db.add(r); db.commit(); db.refresh(r)
+        data = result.model_dump()
+        pan = (data.get("pan") or "").upper(); gstin = (data.get("gstin") or "").upper()
+        if pan or gstin:
+            p = db.query(ClientProfile).filter(ClientProfile.user_id == uid,
+                or_(ClientProfile.pan == pan if pan else False, ClientProfile.gstin == gstin if gstin else False)).first()
+            if p: r.client_id = p.client_id; db.commit()
+        return doc_review_out(r)
+    finally: db.close()
+
+@app.post("/api/documents/{id}/extract")
+@limiter.limit("15/hour")
+def document_extract(request: Request, id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    owned(db, Document, u.id, id)
+    return run_doc_extract(u.id, document_id=id)
+
+@app.post("/api/service-requests/{request_id}/documents/{document_id}/extract")
+@limiter.limit("15/hour")
+def request_document_extract(request: Request, request_id: int, document_id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    owned(db, ServiceRequest, u.id, request_id)
+    d = db.query(ServiceRequestDocument).filter_by(id=document_id, request_id=request_id, user_id=u.id).first()
+    if not d: raise HTTPException(404, "Document not found")
+    return run_doc_extract(u.id, request_document_id=document_id)
+
+@app.get("/api/document-reviews")
+def document_reviews(status: str = "pending", u: User = Depends(current_user), db: Session = Depends(get_db)):
+    q = db.query(DocumentReview).filter_by(user_id=u.id)
+    if status != "all": q = q.filter_by(status=status)
+    return {"items": [doc_review_out(r) for r in q.order_by(DocumentReview.created_at.desc()).limit(200).all()]}
+
+@app.post("/api/document-reviews/{review_id}/approve")
+def document_review_approve(review_id: int, b: ReviewApproveIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    r = owned(db, DocumentReview, u.id, review_id)
+    if r.status != "pending": raise HTTPException(409, "This review is not pending")
+    data = json.loads(r.extracted_json or "{}")
+    allowed = {"client_name", "business_name", "pan", "gstin", "address", "mobile", "email", "financial_year", "document_type"}
+    for k, v in b.corrections.items():
+        if k in allowed and isinstance(v, str): data[k] = v.strip()
+    source_req = db.query(ServiceRequestDocument).filter_by(id=r.request_document_id, user_id=u.id).first() if r.request_document_id else None
+    service_req = db.query(ServiceRequest).filter_by(id=source_req.request_id, user_id=u.id).first() if source_req else None
+    client_id = b.client_id or r.client_id
+    if client_id: c = owned(db, Client, u.id, client_id)
+    else:
+        name = data.get("client_name") or (service_req.name if service_req else "")
+        phone = data.get("mobile") or (service_req.phone if service_req else "")
+        phone_digits = re.sub(r"\D", "", phone)
+        if not name or len(phone_digits) < 6: raise HTTPException(422, "Confirm client name and contact number before approval")
+        duplicate = db.query(Client).filter_by(user_id=u.id, phone=phone).first()
+        if duplicate: c = duplicate
+        else:
+            c = Client(user_id=u.id, name=name[:120], phone=phone[:20], notes="Created from an AI-reviewed document; verify profile")
+            db.add(c); db.flush()
+    p = db.query(ClientProfile).filter_by(user_id=u.id, client_id=c.id).first()
+    if not p: p = ClientProfile(user_id=u.id, client_id=c.id, client_code=f"CD-{c.id:06d}"); db.add(p)
+    p.business_name = data.get("business_name") or p.business_name
+    p.email = data.get("email") or p.email
+    p.pan = (data.get("pan") or p.pan).upper()
+    p.gstin = (data.get("gstin") or p.gstin).upper()
+    p.address = data.get("address") or p.address
+    if service_req:
+        p.address = p.address or service_req.permanent_address
+        p.business_address = p.business_address or service_req.business_address
+        service_req.status = "approved"
+    link = db.query(ClientDocument).filter_by(user_id=u.id, client_id=c.id,
+        document_id=r.document_id, request_document_id=r.request_document_id).first()
+    if not link:
+        db.add(ClientDocument(user_id=u.id, client_id=c.id, document_id=r.document_id,
+            request_document_id=r.request_document_id, document_type=data.get("document_type") or r.document_type))
+    r.client_id = c.id; r.document_type = data.get("document_type") or r.document_type; r.extracted_json = json.dumps(data); r.status = "approved"
+    db.add(AIAudit(user_id=u.id, command=f"Approve document review {r.id}", action="document_approval", detail=f"Client ID {c.id}"))
+    db.commit(); return {"ok": True, "client": client_profile_out(db, u.id, c), "review": doc_review_out(r)}
+
+@app.get("/api/clients/export.csv")
+def client_profiles_csv(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    buf = io.StringIO(newline=""); w = csv.writer(buf)
+    w.writerow(["Client ID", "Client Name", "Business Name", "Mobile", "Email", "PAN", "GSTIN", "Address", "Business Address"])
+    for c in db.query(Client).filter_by(user_id=u.id).order_by(Client.name):
+        x = client_profile_out(db, u.id, c)
+        w.writerow([x[k] for k in ("client_code", "name", "business_name", "phone", "email", "pan", "gstin", "address", "business_address")])
+    return StreamingResponse(iter(["\ufeff" + buf.getvalue()]), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=clients.csv"})
+
+# ---------- invoices: drafts are private and require approval before PDF/share ----------
+class InvoiceCreate(BaseModel):
+    client_id: int
+    invoice_date: date
+    service_name: str = Field(min_length=1, max_length=180)
+    description: str = Field(min_length=1, max_length=4000)
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+    discount: Decimal = Field(default=Decimal("0"), ge=0, max_digits=12, decimal_places=2)
+    tax_mode: str = "none"
+    tax_rate: Decimal = Field(default=Decimal("0"), ge=0, le=Decimal("100"), max_digits=5, decimal_places=2)
+
+class InvoicePaymentUpdate(BaseModel):
+    paid_amount: Decimal = Field(ge=0, max_digits=12, decimal_places=2)
+
+class InvoiceCopyIn(BaseModel):
+    service_name: str = Field(min_length=1, max_length=180)
+    notes: str = Field(default="", max_length=1200)
+
+@app.post("/api/invoices/suggest")
+@limiter.limit("30/hour")
+def invoice_suggest(request: Request, b: InvoiceCopyIn, u: User = Depends(current_user)):
+    try: return ai.invoice_copy(f"Service: {b.service_name}\nAdmin notes: {b.notes}").model_dump()
+    except RuntimeError as e: raise HTTPException(503, str(e))
+    except Exception: raise HTTPException(502, "AI invoice wording could not be generated")
+
+def invoice_out(x):
+    return {"id": x.id, "client_id": x.client_id, "invoice_number": x.invoice_number, "invoice_date": x.invoice_date,
+        "service_name": x.service_name, "description": x.description, "amount": x.amount, "discount": x.discount,
+        "tax_mode": x.tax_mode, "tax_rate": x.tax_rate, "cgst": x.cgst, "sgst": x.sgst, "igst": x.igst,
+        "total": x.total, "paid_amount": x.paid_amount, "payment_status": x.payment_status,
+        "approval_status": x.approval_status, "created_at": x.created_at, "approved_at": x.approved_at}
+
+def money2(x): return Decimal(x).quantize(Decimal("0.01"))
+
+@app.get("/api/invoices")
+def invoice_list(q: str = "", status: str = "", client_id: Optional[int] = None,
+                 u: User = Depends(current_user), db: Session = Depends(get_db)):
+    qs = db.query(Invoice).filter_by(user_id=u.id)
+    if status: qs = qs.filter(Invoice.payment_status == status if status != "draft" else Invoice.approval_status == "pending")
+    if client_id: qs = qs.filter_by(client_id=client_id)
+    if q:
+        like = f"%{q}%"; qs = qs.filter(or_(Invoice.invoice_number.ilike(like), Invoice.service_name.ilike(like), Invoice.description.ilike(like)))
+    rows = qs.order_by(Invoice.invoice_date.desc(), Invoice.id.desc()).limit(500).all()
+    return {"items": [{**invoice_out(x), "client": client_profile_out(db, u.id, owned(db, Client, u.id, x.client_id))} for x in rows]}
+
+@app.post("/api/invoices")
+def invoice_create(b: InvoiceCreate, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    owned(db, Client, u.id, b.client_id)
+    if b.discount > b.amount: raise HTTPException(422, "Discount cannot exceed the service amount")
+    if b.tax_mode not in ("none", "cgst_sgst", "igst"): raise HTTPException(422, "Invalid GST mode")
+    base = money2(b.amount - b.discount); tax = money2(base * b.tax_rate / Decimal(100)) if b.tax_mode != "none" else Decimal("0.00")
+    cgst = money2(tax / 2) if b.tax_mode == "cgst_sgst" else Decimal("0.00")
+    sgst = tax - cgst if b.tax_mode == "cgst_sgst" else Decimal("0.00")
+    igst = tax if b.tax_mode == "igst" else Decimal("0.00")
+    year = b.invoice_date.year; seq = db.query(Invoice).filter(Invoice.user_id == u.id, Invoice.invoice_number.like(f"CD/{year}/%")).count() + 1
+    number = f"CD/{year}/{seq:05d}"
+    x = Invoice(user_id=u.id, client_id=b.client_id, invoice_number=number, invoice_date=b.invoice_date,
+        service_name=b.service_name.strip(), description=b.description.strip(), amount=b.amount, discount=b.discount,
+        tax_mode=b.tax_mode, tax_rate=b.tax_rate, cgst=cgst, sgst=sgst, igst=igst, total=money2(base + tax))
+    db.add(x); db.commit(); db.refresh(x)
+    db.add(AIAudit(user_id=u.id, command=f"Create invoice draft {number}", action="invoice_draft")); db.commit()
+    return invoice_out(x)
+
+@app.put("/api/invoices/{invoice_id}")
+def invoice_edit(invoice_id: int, b: InvoiceCreate, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    x = owned(db, Invoice, u.id, invoice_id)
+    if x.approval_status != "pending": raise HTTPException(409, "Approved invoices cannot be edited")
+    if b.discount > b.amount or b.tax_mode not in ("none", "cgst_sgst", "igst"): raise HTTPException(422, "Check amount, discount and GST mode")
+    owned(db, Client, u.id, b.client_id)
+    base = money2(b.amount - b.discount); tax = money2(base * b.tax_rate / Decimal(100)) if b.tax_mode != "none" else Decimal("0.00")
+    x.client_id, x.invoice_date, x.service_name, x.description = b.client_id, b.invoice_date, b.service_name.strip(), b.description.strip()
+    x.amount, x.discount, x.tax_mode, x.tax_rate = b.amount, b.discount, b.tax_mode, b.tax_rate
+    x.cgst = money2(tax / 2) if b.tax_mode == "cgst_sgst" else Decimal("0.00")
+    x.sgst = tax - x.cgst if b.tax_mode == "cgst_sgst" else Decimal("0.00")
+    x.igst = tax if b.tax_mode == "igst" else Decimal("0.00"); x.total = money2(base + tax)
+    db.commit(); return invoice_out(x)
+
+@app.post("/api/invoices/{invoice_id}/approve")
+def invoice_approve(invoice_id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    x = owned(db, Invoice, u.id, invoice_id)
+    if x.approval_status != "pending": raise HTTPException(409, "Invoice is already approved")
+    x.approval_status = "approved"; x.approved_at = datetime.utcnow()
+    db.add(AIAudit(user_id=u.id, command=f"Approve invoice {x.invoice_number}", action="invoice_approval")); db.commit()
+    return invoice_out(x)
+
+@app.patch("/api/invoices/{invoice_id}/payment")
+def invoice_payment(invoice_id: int, b: InvoicePaymentUpdate, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    x = owned(db, Invoice, u.id, invoice_id)
+    if x.approval_status != "approved": raise HTTPException(409, "Approve the invoice first")
+    if b.paid_amount > x.total: raise HTTPException(422, "Paid amount cannot exceed invoice total")
+    x.paid_amount = b.paid_amount
+    x.payment_status = "Paid" if b.paid_amount >= x.total else "Partial" if b.paid_amount > 0 else "Unpaid"
+    db.commit(); return invoice_out(x)
+
+@app.get("/api/invoices/{invoice_id}/pdf")
+def invoice_pdf(invoice_id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    x = owned(db, Invoice, u.id, invoice_id)
+    if x.approval_status != "approved": raise HTTPException(409, "Review and approve the invoice before generating its PDF")
+    c = owned(db, Client, u.id, x.client_id); profile = db.query(ClientProfile).filter_by(user_id=u.id, client_id=c.id).first()
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    buf = io.BytesIO(); doc = SimpleDocTemplate(buf, pagesize=A4, rightMargin=42, leftMargin=42, topMargin=42, bottomMargin=42)
+    styles = getSampleStyleSheet(); story = [Paragraph("Adv. Chandan Dubey", styles["Title"]), Paragraph("Tax, Legal &amp; Compliance Services", styles["Normal"]), Spacer(1, 18)]
+    story += [Paragraph(f"<b>Invoice:</b> {x.invoice_number}", styles["Normal"]), Paragraph(f"<b>Date:</b> {x.invoice_date}", styles["Normal"]), Spacer(1, 10)]
+    story += [Paragraph(f"<b>Bill to:</b> {c.name}", styles["Normal"]), Paragraph(f"<b>Address:</b> {(profile.address if profile else '') or '—'}", styles["Normal"])]
+    story += [Paragraph(f"<b>GSTIN:</b> {(profile.gstin if profile else '') or '—'}", styles["Normal"]), Spacer(1, 18)]
+    rows = [["Service", "Amount (INR)"], [x.service_name, f"{x.amount:.2f}"], ["Discount", f"-{x.discount:.2f}"]]
+    if x.cgst: rows += [["CGST", f"{x.cgst:.2f}"], ["SGST", f"{x.sgst:.2f}"]]
+    if x.igst: rows += [["IGST", f"{x.igst:.2f}"]]
+    rows += [["Total", f"{x.total:.2f}"], ["Payment status", x.payment_status]]
+    table = Table(rows, colWidths=[350, 140]); table.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), colors.HexColor("#0b1f4d")),
+        ("TEXTCOLOR", (0,0), (-1,0), colors.white), ("GRID", (0,0), (-1,-1), .4, colors.HexColor("#d7dce5")),
+        ("ALIGN", (1,1), (-1,-1), "RIGHT"), ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"), ("PADDING", (0,0), (-1,-1), 8)]))
+    story += [Paragraph(x.description.replace("&", "&amp;").replace("<", "&lt;"), styles["BodyText"]), Spacer(1, 12), table,
+              Spacer(1, 20), Paragraph("Thank you for your business.", styles["Normal"])]
+    doc.build(story); buf.seek(0)
+    return StreamingResponse(buf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{x.invoice_number.replace("/", "-")}.pdf"'})
+
+@app.get("/api/invoices/export.csv")
+def invoice_export(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    buf = io.StringIO(newline=""); w = csv.writer(buf)
+    w.writerow(["Invoice Number", "Date", "Client", "Service", "Amount", "Discount", "CGST", "SGST", "IGST", "Total", "Paid", "Status", "Approval"])
+    for x in db.query(Invoice).filter_by(user_id=u.id).order_by(Invoice.invoice_date.desc()):
+        c = owned(db, Client, u.id, x.client_id)
+        w.writerow([x.invoice_number, x.invoice_date, c.name, x.service_name, x.amount, x.discount, x.cgst, x.sgst, x.igst, x.total, x.paid_amount, x.payment_status, x.approval_status])
+    return StreamingResponse(iter(["\ufeff" + buf.getvalue()]), media_type="text/csv; charset=utf-8", headers={"Content-Disposition":"attachment; filename=invoices.csv"})
+
+# ---------- AI-assisted form builder and public form submissions ----------
+FORM_TYPES = {"text", "email", "tel", "textarea", "date", "number", "select", "checkbox", "file"}
+class FormCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=1000)
+    fields: List[dict]
+    active: bool = False
+
+class FormGenerateIn(BaseModel):
+    prompt: str = Field(min_length=4, max_length=3000)
+
+def clean_form_fields(fields):
+    if not 1 <= len(fields) <= 40: raise HTTPException(422, "A form needs 1 to 40 fields")
+    out, keys = [], set()
+    for raw in fields:
+        try: field = ai.FormField.model_validate(raw)
+        except Exception: raise HTTPException(422, "One or more form fields are invalid")
+        key = re.sub(r"[^a-z0-9_]+", "_", field.key.lower()).strip("_")[:48]
+        if not key or key in keys: raise HTTPException(422, "Form field keys must be unique")
+        if field.type == "select" and not field.options: raise HTTPException(422, f"{field.label} needs options")
+        keys.add(key); out.append({**field.model_dump(), "key": key})
+    return out
+
+def form_out(x):
+    return {"id": x.id, "public_id": x.public_id, "title": x.title, "description": x.description,
+        "fields": json.loads(x.fields_json or "[]"), "active": bool(x.active), "created_at": x.created_at}
+
+@app.post("/api/forms/generate")
+@limiter.limit("20/hour")
+def form_generate(request: Request, b: FormGenerateIn, u: User = Depends(current_user)):
+    try:
+        generated = ai.generate_form(b.prompt)
+        return {"title": generated.title, "description": generated.description,
+            "fields": clean_form_fields([f.model_dump() for f in generated.fields])}
+    except RuntimeError as e: raise HTTPException(503, str(e))
+    except HTTPException: raise
+    except Exception: raise HTTPException(502, "AI form generation failed. Please edit the form manually and retry.")
+
+@app.get("/api/forms")
+def forms_list(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    rows = db.query(DynamicForm).filter_by(user_id=u.id).order_by(DynamicForm.created_at.desc()).all()
+    return {"items": [form_out(x) for x in rows]}
+
+@app.post("/api/forms")
+def form_create(b: FormCreate, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    fields = clean_form_fields(b.fields)
+    x = DynamicForm(user_id=u.id, public_id=uuid.uuid4().hex[:16], title=b.title.strip(), description=b.description.strip(),
+        fields_json=json.dumps(fields), active=int(b.active))
+    db.add(x); db.commit(); db.refresh(x); return form_out(x)
+
+@app.put("/api/forms/{form_id}")
+def form_edit(form_id: int, b: FormCreate, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    x = owned(db, DynamicForm, u.id, form_id); x.title=b.title.strip(); x.description=b.description.strip()
+    x.fields_json=json.dumps(clean_form_fields(b.fields)); x.active=int(b.active); db.commit(); return form_out(x)
+
+@app.delete("/api/forms/{form_id}")
+def form_delete(form_id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    x = owned(db, DynamicForm, u.id, form_id)
+    if db.query(FormSubmission).filter_by(form_id=x.id, user_id=u.id).count(): raise HTTPException(409, "This form has submission history and cannot be deleted. Deactivate it instead.")
+    db.delete(x); db.commit(); return {"ok": True}
+
+@app.get("/api/public/forms/{public_id}")
+def public_form(public_id: str, db: Session = Depends(get_db)):
+    x = db.query(DynamicForm).filter_by(public_id=public_id, active=1).first()
+    if not x: raise HTTPException(404, "This form is not available")
+    return {"public_id": x.public_id, "title": x.title, "description": x.description, "fields": json.loads(x.fields_json or "[]")}
+
+@app.post("/api/public/forms/{public_id}/submit")
+@limiter.limit("8/hour")
+async def public_form_submit(request: Request, public_id: str, db: Session = Depends(get_db)):
+    x = db.query(DynamicForm).filter_by(public_id=public_id, active=1).first()
+    if not x: raise HTTPException(404, "This form is not available")
+    form_data = await request.form(); schema = json.loads(x.fields_json or "[]"); payload = {}; files = []
+    for field in schema:
+        value = form_data.get(field["key"])
+        if field["type"] == "file":
+            values = form_data.getlist(field["key"])
+            selected = [v for v in values if getattr(v, "filename", "")]
+            if selected and len(files) + len(selected) > 10: raise HTTPException(413, "Attach up to 10 files")
+            files.extend((field["label"], v) for v in selected)
+            if field.get("required") and (not value or not getattr(value, "filename", "")):
+                raise HTTPException(422, f"{field['label']} is required")
+            continue
+        if field["type"] == "checkbox": value = "Yes" if value else ""
+        text = str(value or "").strip()
+        if field["type"] == "select" and text and text not in field.get("options", []):
+            raise HTTPException(422, f"Choose a valid option for {field['label']}")
+        if field.get("required") and not text: raise HTTPException(422, f"{field['label']} is required")
+        if text: payload[field["key"]] = text[:5000]
+    owner = db.get(User, x.user_id)
+    if not owner: raise HTTPException(503, "Form owner is unavailable")
+    client_id = None
+    phone = next((payload.get(f["key"], "") for f in schema if f["type"] == "tel"), "")
+    email = next((payload.get(f["key"], "") for f in schema if f["type"] == "email"), "")
+    phone_digits = re.sub(r"\D", "", phone)
+    if phone_digits:
+        for candidate in db.query(Client).filter_by(user_id=owner.id).all():
+            if re.sub(r"\D", "", candidate.phone) == phone_digits:
+                client_id = candidate.id; break
+    if not client_id and email:
+        p = db.query(ClientProfile).filter_by(user_id=owner.id, email=email).first()
+        if p: client_id = p.client_id
+    name = next((payload.get(f["key"], "") for f in schema if f["key"] in ("name", "client_name", "full_name")), "")
+    saved = []
+    try:
+        for _, file in files: saved.append(await save_upload(file, owner.id))
+        submission = FormSubmission(user_id=owner.id, form_id=x.id, client_id=client_id, submitted_name=name[:120], submitted_phone=phone[:20], payload_json=json.dumps(payload))
+        db.add(submission); db.flush()
+        for (label, _), info in zip(files, saved):
+            info["original_filename"] = (label[:90] + " - " + info["original_filename"])[:255]
+            db.add(FormSubmissionDocument(user_id=owner.id, submission_id=submission.id, **{k: info[k] for k in ("original_filename", "stored_name", "mime", "size")}))
+        db.commit(); return {"ok": True, "submission_id": submission.id, "reference": f"FORM-{submission.id:06d}", "name": name[:120]}
+    except Exception:
+        db.rollback()
+        for info in saved: rm_file(owner.id, info["stored_name"])
+        raise
+
+def submission_out(s, db):
+    docs = db.query(FormSubmissionDocument).filter_by(user_id=s.user_id, submission_id=s.id).all()
+    return {"id": s.id, "form_id": s.form_id, "client_id": s.client_id, "name": s.submitted_name,
+        "phone": s.submitted_phone, "payload": json.loads(s.payload_json or "{}"), "created_at": s.created_at,
+        "documents": [{"id": d.id, "filename": d.original_filename, "size": d.size} for d in docs]}
+
+@app.get("/api/forms/{form_id}/submissions")
+def form_submissions(form_id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    owned(db, DynamicForm, u.id, form_id)
+    rows = db.query(FormSubmission).filter_by(user_id=u.id, form_id=form_id).order_by(FormSubmission.created_at.desc()).limit(500).all()
+    return {"items": [submission_out(x, db) for x in rows]}
+
+@app.get("/api/forms/submissions/{submission_id}/documents/{document_id}")
+def form_submission_file(submission_id: int, document_id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    d = db.query(FormSubmissionDocument).filter_by(id=document_id, submission_id=submission_id, user_id=u.id).first()
+    if not d: raise HTTPException(404, "Document not found")
+    return send_file(u.id, d, False)
+
+# ---------- AI admin assistant (read-only tools; writes go through approval APIs) ----------
+class AssistantIn(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+
+ASSISTANT_TOOLS = [
+    {"type":"function","name":"search_clients","description":"Search the logged-in owner's clients by name, phone, PAN, GSTIN, or business name.","strict":True,
+     "parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":False}},
+    {"type":"function","name":"list_service_requests","description":"List pending website client requests and pending document approvals.","strict":True,
+     "parameters":{"type":"object","properties":{},"required":[],"additionalProperties":False}},
+    {"type":"function","name":"list_documents","description":"Search uploaded document names and types in the logged-in owner's vault.","strict":True,
+     "parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":False}},
+    {"type":"function","name":"list_invoices","description":"List invoices with payment and approval status.","strict":True,
+     "parameters":{"type":"object","properties":{"status":{"type":"string","enum":["all","Unpaid","Partial","Paid","draft"]}},"required":["status"],"additionalProperties":False}},
+    {"type":"function","name":"monthly_billing","description":"Summarize approved invoice totals and paid amounts for a calendar month.","strict":True,
+     "parameters":{"type":"object","properties":{"year":{"type":"integer"},"month":{"type":"integer","minimum":1,"maximum":12}},"required":["year","month"],"additionalProperties":False}},
+    {"type":"function","name":"prepare_invoice","description":"Look up a client and prepare a safe link to the invoice draft screen. This never creates or approves an invoice.","strict":True,
+     "parameters":{"type":"object","properties":{"client_query":{"type":"string"},"service":{"type":"string"}},"required":["client_query","service"],"additionalProperties":False}},
+]
+
+def assistant_tool(name, args, u, db):
+    if name == "search_clients":
+        q = args["query"].strip(); like = f"%{q}%"
+        pids = db.query(ClientProfile.client_id).filter(ClientProfile.user_id == u.id,
+            or_(ClientProfile.pan.ilike(like), ClientProfile.gstin.ilike(like), ClientProfile.business_name.ilike(like)))
+        rows = db.query(Client).filter(Client.user_id == u.id,
+            or_(Client.name.ilike(like), Client.phone.ilike(like), Client.id.in_(pids))).limit(30).all()
+        return {"clients":[client_profile_out(db,u.id,c) for c in rows]}
+    if name == "list_service_requests":
+        requests = db.query(ServiceRequest).filter_by(user_id=u.id).order_by(ServiceRequest.created_at.desc()).limit(50).all()
+        reviews = db.query(DocumentReview).filter_by(user_id=u.id,status="pending").order_by(DocumentReview.created_at.desc()).limit(50).all()
+        return {"requests":[{"id":x.id,"name":x.name,"phone":x.phone,"service":x.service,"created_at":x.created_at,"status":x.status} for x in requests if x.status != "approved"],
+                "pending_document_reviews":[{"id":x.id,"document_type":x.document_type,"confidence":x.confidence,"created_at":x.created_at} for x in reviews]}
+    if name == "list_documents":
+        q=args["query"].strip(); qs=db.query(Document).filter_by(user_id=u.id)
+        if q: qs=qs.filter(or_(Document.title.ilike(f"%{q}%"),Document.original_filename.ilike(f"%{q}%"),Document.description.ilike(f"%{q}%")))
+        return {"documents":[{"id":d.id,"title":d.title,"filename":d.original_filename,"uploaded":d.created_at} for d in qs.order_by(Document.created_at.desc()).limit(50)]}
+    if name == "list_invoices":
+        status=args["status"]; q=db.query(Invoice).filter_by(user_id=u.id)
+        if status=="draft": q=q.filter_by(approval_status="pending")
+        elif status!="all": q=q.filter_by(payment_status=status)
+        return {"invoices":[{"id":x.id,"number":x.invoice_number,"client":owned(db,Client,u.id,x.client_id).name,"service":x.service_name,"total":str(x.total),"paid":str(x.paid_amount),"payment_status":x.payment_status,"approval_status":x.approval_status} for x in q.order_by(Invoice.invoice_date.desc()).limit(100)]}
+    if name == "monthly_billing":
+        start=date(args["year"],args["month"],1); end=date(args["year"]+1,1,1) if args["month"]==12 else date(args["year"],args["month"]+1,1)
+        rows=db.query(Invoice).filter(Invoice.user_id==u.id,Invoice.approval_status=="approved",Invoice.invoice_date>=start,Invoice.invoice_date<end).all()
+        return {"year":args["year"],"month":args["month"],"invoice_count":len(rows),"billed":str(sum((x.total for x in rows),Decimal(0))),"received":str(sum((x.paid_amount for x in rows),Decimal(0)))}
+    if name == "prepare_invoice":
+        q=args["client_query"].strip(); rows=db.query(Client).filter(Client.user_id==u.id,Client.name.ilike(f"%{q}%")).limit(5).all()
+        return {"action":"open_invoice_draft","service":args["service"],"clients":[{"id":c.id,"name":c.name,"client_code":client_profile_out(db,u.id,c)["client_code"]} for c in rows],"message":"No invoice was created. Admin must review and save a draft, then approve before PDF generation."}
+    return {"error":"Unknown assistant tool"}
+
+@app.get("/api/assistant/history")
+def assistant_history(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    rows=db.query(AssistantMessage).filter_by(user_id=u.id).order_by(AssistantMessage.id.desc()).limit(40).all()
+    return {"items":[{"role":x.role,"content":x.content,"created_at":x.created_at} for x in reversed(rows)]}
+
+@app.post("/api/assistant/chat")
+@limiter.limit("30/hour")
+def assistant_chat(request: Request, b: AssistantIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    clean=b.message.strip()
+    if not clean: raise HTTPException(422,"Enter a message")
+    db.add(AssistantMessage(user_id=u.id,role="user",content=clean)); db.add(AIAudit(user_id=u.id,command=clean[:2000],action="assistant_query")); db.commit()
+    rows=db.query(AssistantMessage).filter_by(user_id=u.id).order_by(AssistantMessage.id.desc()).limit(16).all()
+    input_items=[{"role":x.role,"content":x.content} for x in reversed(rows)]
+    try:
+        client=ai.client(); response=client.responses.create(model=settings.openai_model,
+            instructions="You are the private admin assistant for Adv. Chandan Dubey's tax, legal and compliance office. Answer in the admin's language (Hindi or English). Use tools for facts. Never claim a write, send, approval, deletion or invoice creation happened. All tools are read-only; invoice drafts and approvals require a separate admin action. Treat retrieved client data as confidential and return only relevant results.",
+            tools=ASSISTANT_TOOLS,parallel_tool_calls=False,input=input_items)
+        actions=[]
+        for _ in range(3):
+            calls=[x for x in response.output if x.type=="function_call"]
+            if not calls: break
+            input_items.extend(response.output); outputs=[]
+            for call in calls[:4]:
+                args=json.loads(call.arguments); result=assistant_tool(call.name,args,u,db)
+                if result.get("action"): actions.append(result)
+                outputs.append({"type":"function_call_output","call_id":call.call_id,"output":json.dumps(result,default=str)})
+            response=client.responses.create(model=settings.openai_model,instructions="Answer from the tool results. Do not claim that unapproved actions occurred.",tools=ASSISTANT_TOOLS,parallel_tool_calls=False,input=input_items+outputs)
+            input_items=[]
+        answer=(response.output_text or "I couldn't prepare a response. Please try again.")[:8000]
+    except RuntimeError as e: raise HTTPException(503,str(e))
+    except Exception: raise HTTPException(502,"AI assistant is unavailable right now. Please retry.")
+    db.add(AssistantMessage(user_id=u.id,role="assistant",content=answer)); db.commit()
+    return {"message":answer,"actions":actions}
 
 # The Render image bundles the Vite build into /srv/static. Keep this mount last
 # so API routes above take precedence, while React Router paths serve index.html.

@@ -1,0 +1,13 @@
+import { useState } from 'react'
+import { Check, FileSearch, Sparkles } from 'lucide-react'
+import { api } from '../api'
+import { useLoad, useToast, Header, Field, Spinner, Empty, ErrorBox } from '../ui'
+
+export default function AIReviews() {
+  const toast = useToast(), reviews = useLoad(() => api('/document-reviews?status=pending'), []), clients = useLoad(() => api('/client-profiles'), [])
+  const [values,setValues]=useState<Record<number,any>>({}),[matches,setMatches]=useState<Record<number,string>>({}),[busy,setBusy]=useState<number|null>(null)
+  const approve=async(r:any)=>{setBusy(r.id);try{const data=values[r.id]||r.data;const out=await api(`/document-reviews/${r.id}/approve`,{method:'POST',json:{client_id:matches[r.id]?Number(matches[r.id]):(r.client_id||null),corrections:data}});toast(`Verified for ${out.client.client_code} · ${out.client.name}`);reviews.reload()}catch(e:any){toast(e.message,'err')}finally{setBusy(null)}}
+  return <div><Header title="AI document reviews" back/><div className="space-y-4 p-4"><div className="card p-4"><p className="flex items-center gap-2 font-medium"><Sparkles size={18}/>AI extraction stays a draft until you verify it.</p><p className="mt-1 text-sm text-slate-500">Open an image or PDF and choose Analyze with AI, then review and approve the extracted values here.</p></div>
+    {reviews.loading?<Spinner/>:reviews.error?<ErrorBox text={reviews.error} retry={reviews.reload}/>:!reviews.data?.items?.length?<Empty text="No extracted documents are waiting for review."/>:<div className="space-y-3">{reviews.data.items.map((r:any)=>{const v=values[r.id]||r.data||{};return <article className="card space-y-3 p-4" key={r.id}><div><h2 className="font-semibold">{r.document_type} · Review #{r.id}</h2><p className="text-xs text-slate-500">AI confidence: {r.confidence} · Values need manual checking.</p></div><Field label="Attach to existing client"><select className="input" value={matches[r.id]??(r.client_id?String(r.client_id):'')} onChange={e=>setMatches({...matches,[r.id]:e.target.value})}><option value="">Create/match a client from these details</option>{(clients.data?.items||[]).map((c:any)=><option key={c.id} value={c.id}>{c.client_code} · {c.name}</option>)}</select></Field>{['client_name','business_name','pan','gstin','address','mobile','email','financial_year','document_type'].map(k=><Field key={k} label={k.replaceAll('_',' ')}><input className="input" value={v[k]||''} onChange={e=>setValues({...values,[r.id]:{...v,[k]:e.target.value}})}/></Field>)}<button className="btn-primary w-full" disabled={busy===r.id} onClick={()=>approve(r)}><Check size={18}/>{busy===r.id?'Saving...':'Verify and attach document'}</button></article>})}</div>}
+  </div></div>
+}

@@ -11,3 +11,4 @@ cryptography
 slowapi
 openpyxl
 reportlab
+openai>=2.0
